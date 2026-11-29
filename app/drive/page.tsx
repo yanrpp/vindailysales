@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { useAuth } from "@/lib/auth/auth-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -31,10 +32,10 @@ import {
   Search,
   LayoutGrid,
   List as ListIcon,
+  Images,
   ChevronRight,
   Users,
   Send,
-  Clock,
   RotateCcw,
   Edit3,
   FolderInput,
@@ -123,6 +124,22 @@ type DriveSection =
   | "recent"
   | "trash";
 
+const VALID_DRIVE_SECTIONS: DriveSection[] = [
+  "my-drive",
+  "shared-with-me",
+  "shared-by-me",
+  "starred",
+  "recent",
+  "trash",
+];
+
+function parseDriveSection(raw: string | null): DriveSection {
+  if (raw && VALID_DRIVE_SECTIONS.includes(raw as DriveSection)) {
+    return raw as DriveSection;
+  }
+  return "my-drive";
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes === 0) return "0 B";
   const k = 1024;
@@ -131,19 +148,51 @@ export function formatBytes(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
-export default function DrivePage() {
+const TRASH_RETENTION_DAYS = 7;
+
+function getTrashDaysRemaining(trashedAt: string | null | undefined): number | null {
+  if (!trashedAt) return null;
+  const start = new Date(trashedAt);
+  if (isNaN(start.getTime())) return null;
+  const expires = new Date(start);
+  expires.setDate(expires.getDate() + TRASH_RETENTION_DAYS);
+  return Math.max(0, Math.ceil((expires.getTime() - Date.now()) / (1000 * 60 * 60 * 24)));
+}
+
+function formatTrashCountdown(trashedAt: string | null | undefined): string | null {
+  const days = getTrashDaysRemaining(trashedAt);
+  if (days === null) return null;
+  if (days <= 0) return "จะถูกลบถาวรเร็วๆ นี้";
+  return `ลบถาวรใน ${days} วัน`;
+}
+
+function isImageFile(item: DriveItem): boolean {
+  if (item.type !== "FILE") return false;
+  const mime = (item.mimeType || "").toLowerCase();
+  const ext = (item.extension || "").toLowerCase();
+  return (
+    mime.startsWith("image/") ||
+    ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "heif"].includes(ext)
+  );
+}
+
+function DrivePageInner() {
   const { token, user } = useAuth();
+  const searchParams = useSearchParams();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Navigation & Filtering State
-  const [section, setSection] = useState<DriveSection>("my-drive");
+  const section = parseDriveSection(searchParams.get("section"));
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [fileTypeFilter, setFileTypeFilter] = useState("ALL");
   const [sortBy, setSortBy] = useState<"updatedAt" | "name" | "size">("updatedAt");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
-  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [viewMode, setViewMode] = useState<"grid" | "list" | "gallery">("grid");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  const thumbUrlsRef = useRef<Record<string, string>>({});
 
   // Data State
   const [items, setItems] = useState<DriveItem[]>([]);
@@ -261,6 +310,11 @@ export default function DrivePage() {
         setBreadcrumbs(data.breadcrumbs || []);
         setAllFolders(data.allFolders || []);
         if (data.storage) setStorage(data.storage);
+        if (data.trash?.purgedCount > 0) {
+          showToast(
+            `ลบถาวรอัตโนมัติ ${data.trash.purgedCount} รายการที่เกิน ${data.trash.retentionDays || TRASH_RETENTION_DAYS} วันในถังขยะ`
+          );
+        }
       } else {
         showToast(data.error || "ไม่สามารถโหลดข้อมูลคลังไฟล์ได้", "error");
       }
@@ -295,12 +349,132 @@ export default function DrivePage() {
     fetchUsers();
   }, [fetchUsers]);
 
-  // เปลี่ยนหมวดหมู่เมนูด้านซ้าย
-  const handleSelectSection = (newSection: DriveSection) => {
-    setSection(newSection);
+  // เคลียร์การเลือกเมื่อเปลี่ยนโฟลเดอร์/ตัวกรอง
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [currentFolderId, searchQuery, fileTypeFilter]);
+
+  // ตัด id ที่ไม่อยู่ในรายการปัจจุบันออกจากการเลือก
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(items.map((i) => i.id));
+      const next = new Set([...prev].filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [items]);
+
+  // โหลด thumbnail รูปภาพสำหรับมุมมอง gallery / grid
+  useEffect(() => {
+    thumbUrlsRef.current = thumbUrls;
+  }, [thumbUrls]);
+
+  useEffect(() => {
+    if (!token || (viewMode !== "gallery" && viewMode !== "grid")) return;
+
+    const imageItems = items.filter(isImageFile);
+    let cancelled = false;
+
+    const loadThumbs = async () => {
+      for (const item of imageItems) {
+        if (cancelled) break;
+        if (thumbUrlsRef.current[item.id]) continue;
+
+        if (item.blobUrl && item.blobUrl.startsWith("http")) {
+          setThumbUrls((prev) => {
+            if (prev[item.id]) return prev;
+            const next = { ...prev, [item.id]: item.blobUrl! };
+            thumbUrlsRef.current = next;
+            return next;
+          });
+          continue;
+        }
+
+        try {
+          const res = await fetch(`/api/drive/${item.id}/download?inline=true`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok || cancelled) continue;
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            break;
+          }
+          setThumbUrls((prev) => {
+            if (prev[item.id]) {
+              URL.revokeObjectURL(url);
+              return prev;
+            }
+            const next = { ...prev, [item.id]: url };
+            thumbUrlsRef.current = next;
+            return next;
+          });
+        } catch {
+          // skip failed thumb
+        }
+      }
+    };
+
+    loadThumbs();
+    return () => {
+      cancelled = true;
+    };
+  }, [items, viewMode, token]);
+
+  // ล้าง object URL ที่ไม่ใช้แล้ว
+  useEffect(() => {
+    const visibleIds = new Set(items.map((i) => i.id));
+    setThumbUrls((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, url] of Object.entries(prev)) {
+        if (visibleIds.has(id)) {
+          next[id] = url;
+        } else {
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      thumbUrlsRef.current = next;
+      return next;
+    });
+  }, [items]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(thumbUrlsRef.current).forEach((url) => {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      });
+    };
+  }, []);
+
+  // เมื่อเปลี่ยน section จากเมนูย่อยใน Sidebar (URL) ให้เคลียร์โฟลเดอร์ที่เปิดอยู่
+  useEffect(() => {
     setCurrentFolderId(null);
     setDetailItem(null);
+    setSelectedIds(new Set());
+  }, [section]);
+
+  const toggleSelectItem = (id: string, e?: React.MouseEvent | React.ChangeEvent) => {
+    if (e && "stopPropagation" in e) e.stopPropagation();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
+
+  const selectAllItems = () => {
+    setSelectedIds(new Set(items.map((i) => i.id)));
+  };
+
+  const clearSelection = () => setSelectedIds(new Set());
+
+  const allItemsSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
+  const someItemsSelected = selectedIds.size > 0 && !allItemsSelected;
 
   // สร้างโฟลเดอร์ใหม่
   const handleCreateFolder = async (e: React.FormEvent) => {
@@ -337,11 +511,29 @@ export default function DrivePage() {
   };
 
   // อัปโหลดไฟล์ (ทั้งจากการลากวางและจาก Modal อัปโหลด/ส่งไฟล์)
+  const DRIVE_MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
+  const DRIVE_MAX_FILE_SIZE_LABEL = "500 MB";
+
+  const validateDriveFiles = (filesToCheck: File[]) => {
+    const oversized = filesToCheck.filter((f) => f.size > DRIVE_MAX_FILE_SIZE_BYTES);
+    if (oversized.length === 0) return true;
+    const detail = oversized
+      .map((f) => `"${f.name}" (${formatBytes(f.size)})`)
+      .join(", ");
+    showToast(
+      `ไฟล์มีขนาดเกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์: ${detail}`,
+      "error"
+    );
+    return false;
+  };
+
   const uploadFiles = async (
     filesToUpload: File[],
     options?: { description?: string; shareWithUserId?: string; shareNote?: string }
   ) => {
     if (!filesToUpload || filesToUpload.length === 0) return;
+    if (!validateDriveFiles(filesToUpload)) return;
+
     setUploading(true);
     try {
       const formData = new FormData();
@@ -364,7 +556,20 @@ export default function DrivePage() {
         body: formData,
       });
 
-      const data = await res.json();
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch {
+        const text = await res.text().catch(() => "");
+        showToast(
+          res.status === 413
+            ? `อัปโหลดไม่สำเร็จ: ขนาดไฟล์ใหญ่เกินไป (จำกัด ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์)`
+            : `อัปโหลดไม่สำเร็จ (HTTP ${res.status})${text ? `: ${text.slice(0, 180)}` : ""}`,
+          "error"
+        );
+        return;
+      }
+
       if (res.ok && data.success) {
         showToast(
           options?.shareWithUserId
@@ -378,10 +583,27 @@ export default function DrivePage() {
         setUploadShareNote("");
         fetchDriveItems();
       } else {
-        showToast(data.error || "อัปโหลดไฟล์ไม่สำเร็จ", "error");
+        showToast(
+          data?.error ||
+            (res.status === 413
+              ? `ขนาดไฟล์เกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์`
+              : `อัปโหลดไฟล์ไม่สำเร็จ (HTTP ${res.status})`),
+          "error"
+        );
       }
-    } catch {
-      showToast("เกิดข้อผิดพลาดระหว่างอัปโหลดไฟล์", "error");
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (/Failed to fetch|NetworkError|network/i.test(msg)) {
+        showToast(
+          `อัปโหลดไม่สำเร็จ: การเชื่อมต่อขาดหาย หรือไฟล์ใหญ่เกินที่เซิร์ฟเวอร์รับได้ (สูงสุด ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์)`,
+          "error"
+        );
+      } else {
+        showToast(
+          msg ? `เกิดข้อผิดพลาดระหว่างอัปโหลด: ${msg}` : "เกิดข้อผิดพลาดระหว่างอัปโหลดไฟล์",
+          "error"
+        );
+      }
     } finally {
       setUploading(false);
     }
@@ -485,11 +707,110 @@ export default function DrivePage() {
     });
   };
 
+  // ลบ / กู้คืน / ลบถาวร หลายรายการพร้อมกัน
+  const handleBulkTrash = () => {
+    const count = selectedIds.size;
+    if (count === 0) return;
+    askConfirmation({
+      title: `ย้ายไปถังขยะ ${count} รายการ`,
+      description: `ต้องการย้ายรายการที่เลือกไปยังถังขยะหรือไม่? สามารถกู้คืนได้ภายใน ${TRASH_RETENTION_DAYS} วัน`,
+      confirmText: `ย้าย ${count} รายการ`,
+      variant: "destructive",
+      onConfirm: async () => {
+        const ids = [...selectedIds];
+        const results = await Promise.allSettled(
+          ids.map((id) =>
+            fetch(`/api/drive/${id}`, {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ isTrashed: true }),
+            }).then(async (res) => {
+              if (!res.ok) throw new Error((await res.json()).error || "failed");
+            })
+          )
+        );
+        const ok = results.filter((r) => r.status === "fulfilled").length;
+        const fail = results.length - ok;
+        clearSelection();
+        await fetchDriveItems();
+        if (fail === 0) showToast(`ย้าย ${ok} รายการไปยังถังขยะแล้ว`);
+        else showToast(`ย้ายสำเร็จ ${ok} รายการ, ไม่สำเร็จ ${fail} รายการ`, "error");
+      },
+    });
+  };
+
+  const handleBulkRestore = () => {
+    const count = selectedIds.size;
+    if (count === 0) return;
+    askConfirmation({
+      title: `กู้คืน ${count} รายการ`,
+      description: "ต้องการกู้คืนรายการที่เลือกออกจากถังขยะหรือไม่?",
+      confirmText: `กู้คืน ${count} รายการ`,
+      variant: "default",
+      onConfirm: async () => {
+        const ids = [...selectedIds];
+        const results = await Promise.allSettled(
+          ids.map((id) =>
+            fetch(`/api/drive/${id}`, {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ isTrashed: false }),
+            }).then(async (res) => {
+              if (!res.ok) throw new Error((await res.json()).error || "failed");
+            })
+          )
+        );
+        const ok = results.filter((r) => r.status === "fulfilled").length;
+        const fail = results.length - ok;
+        clearSelection();
+        await fetchDriveItems();
+        if (fail === 0) showToast(`กู้คืน ${ok} รายการเรียบร้อยแล้ว`);
+        else showToast(`กู้คืนสำเร็จ ${ok} รายการ, ไม่สำเร็จ ${fail} รายการ`, "error");
+      },
+    });
+  };
+
+  const handleBulkPermanentDelete = () => {
+    const count = selectedIds.size;
+    if (count === 0) return;
+    askConfirmation({
+      title: `ลบถาวร ${count} รายการ`,
+      description: "รายการที่เลือกจะถูกลบถาวรและไม่สามารถกู้คืนได้อีก",
+      confirmText: `ลบถาวร ${count} รายการ`,
+      variant: "destructive",
+      onConfirm: async () => {
+        const ids = [...selectedIds];
+        const results = await Promise.allSettled(
+          ids.map((id) =>
+            fetch(`/api/drive/${id}`, {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${token}` },
+            }).then(async (res) => {
+              if (!res.ok) throw new Error((await res.json()).error || "failed");
+            })
+          )
+        );
+        const ok = results.filter((r) => r.status === "fulfilled").length;
+        const fail = results.length - ok;
+        clearSelection();
+        await fetchDriveItems();
+        if (fail === 0) showToast(`ลบถาวร ${ok} รายการเรียบร้อยแล้ว`);
+        else showToast(`ลบสำเร็จ ${ok} รายการ, ไม่สำเร็จ ${fail} รายการ`, "error");
+      },
+    });
+  };
+
   // ล้างถังขยะทั้งหมด (ใช้ non-blocking modal แทน window.confirm เพื่อแก้ปัญหา INP 1,141ms)
   const handleEmptyTrash = () => {
     askConfirmation({
       title: "ยืนยันการล้างถังขยะทั้งหมด",
-      description: "คุณแน่ใจหรือไม่ว่าต้องการล้างถังขยะทั้งหมดแบบถาวร? ข้อมูลไฟล์ทั้งหมดในถังขยะจะถูกลบอย่างถาวรและไม่สามารถกู้คืนได้อีก",
+      description: `คุณแน่ใจหรือไม่ว่าต้องการล้างถังขยะทั้งหมดแบบถาวร? รายการจะถูกลบทันที (ปกติระบบจะลบอัตโนมัติหลังครบ ${TRASH_RETENTION_DAYS} วัน)`,
       confirmText: "ล้างถังขยะทั้งหมด",
       variant: "destructive",
       onConfirm: async () => {
@@ -501,6 +822,7 @@ export default function DrivePage() {
           const data = await res.json();
           if (res.ok && data.success) {
             showToast("ล้างถังขยะเรียบร้อยแล้ว");
+            clearSelection();
             fetchDriveItems();
           }
         } catch {
@@ -817,7 +1139,7 @@ export default function DrivePage() {
 
   return (
     <div
-      className="flex flex-col lg:flex-row gap-6 min-h-[calc(100vh-7rem)] relative"
+      className="flex flex-col gap-4 min-h-[calc(100vh-7rem)] relative"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -865,119 +1187,78 @@ export default function DrivePage() {
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            setSelectedFiles(Array.from(e.target.files));
-            setShowUploadModal(true);
+            const picked = Array.from(e.target.files);
+            const allowed = picked.filter((f) => f.size <= DRIVE_MAX_FILE_SIZE_BYTES);
+            const blocked = picked.filter((f) => f.size > DRIVE_MAX_FILE_SIZE_BYTES);
+            if (blocked.length > 0) {
+              showToast(
+                `ข้ามไฟล์ที่เกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์: ${blocked
+                  .map((f) => `"${f.name}" (${formatBytes(f.size)})`)
+                  .join(", ")}`,
+                "error"
+              );
+            }
+            if (allowed.length > 0) {
+              setSelectedFiles(allowed);
+              setShowUploadModal(true);
+            }
             e.target.value = "";
           }
         }}
       />
 
-      {/* Left Drive Sidebar */}
-      <div className="w-full lg:w-64 flex-shrink-0 flex flex-col gap-4">
-        <Card className="border-blue-100 shadow-sm">
-          <CardContent className="p-4 space-y-3">
-            {/* Primary Action Buttons (+ New like Google Drive) */}
-            <div className="grid grid-cols-2 lg:grid-cols-1 gap-2">
-              <Button
-                onClick={() => {
-                  setSelectedFiles([]);
-                  setUploadDescription("");
-                  setUploadShareUserId("");
-                  setUploadShareNote("");
-                  setShowUploadModal(true);
-                }}
-                className="w-full justify-start gap-2.5 bg-blue-600 hover:bg-blue-700 text-white shadow-md py-5 rounded-xl"
-              >
-                <Upload className="h-5 w-5" />
-                <span className="font-semibold">อัปโหลด / ส่งไฟล์</span>
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => setShowNewFolderModal(true)}
-                className="w-full justify-start gap-2.5 border-blue-200 hover:bg-blue-50 text-blue-700 rounded-xl"
-              >
-                <FolderPlus className="h-4 w-4" />
-                <span>สร้างโฟลเดอร์ใหม่</span>
-              </Button>
-            </div>
-
-            {/* Drive Navigation Sections */}
-            <div className="pt-2 space-y-1">
-              {[
-                {
-                  id: "my-drive" as DriveSection,
-                  label: "ไดรฟ์ของฉัน (My Drive)",
-                  icon: <HardDrive className="h-4 w-4" />,
-                },
-                {
-                  id: "shared-with-me" as DriveSection,
-                  label: "ไฟล์ที่ส่งถึงฉัน (Shared)",
-                  icon: <Users className="h-4 w-4" />,
-                },
-                {
-                  id: "shared-by-me" as DriveSection,
-                  label: "ไฟล์ที่ฉันส่ง/แชร์ออก",
-                  icon: <Send className="h-4 w-4" />,
-                },
-                {
-                  id: "recent" as DriveSection,
-                  label: "ไฟล์ล่าสุด (Recent)",
-                  icon: <Clock className="h-4 w-4" />,
-                },
-                {
-                  id: "starred" as DriveSection,
-                  label: "ติดดาว (Starred)",
-                  icon: <Star className="h-4 w-4" />,
-                },
-                {
-                  id: "trash" as DriveSection,
-                  label: "ถังขยะ (Trash)",
-                  icon: <Trash2 className="h-4 w-4" />,
-                },
-              ].map((nav) => (
-                <button
-                  key={nav.id}
-                  onClick={() => handleSelectSection(nav.id)}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                    section === nav.id
-                      ? "bg-blue-100/90 text-blue-800 font-semibold"
-                      : "text-slate-600 hover:bg-slate-100"
-                  }`}
-                >
-                  {nav.icon}
-                  <span>{nav.label}</span>
-                </button>
-              ))}
-            </div>
-
-            {/* Storage Quota Card */}
-            <div className="pt-4 border-t border-slate-100 space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-600">
-                <span className="font-medium flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5 text-blue-600" />
-                  พื้นที่เก็บข้อมูล
-                </span>
-                <span>{storagePercent}%</span>
-              </div>
-              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-indigo-600 rounded-full transition-all duration-300"
-                  style={{ width: `${Math.max(2, storagePercent)}%` }}
-                />
-              </div>
-              <p className="text-xs text-slate-500">
-                ใช้ไป {formatBytes(storage.usedBytes)} จาก {formatBytes(storage.quotaBytes)} ({storage.totalFilesCount} ไฟล์)
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
       {/* Main Drive Content Area */}
       <div className="flex-1 flex flex-col gap-4 min-w-0">
-        {/* Top Search & Filter Toolbar */}
+        {/* Actions + Search & Filter Toolbar */}
         <Card className="border-slate-200/80 shadow-xs">
-          <CardContent className="p-3 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+          <CardContent className="p-3 sm:p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  onClick={() => {
+                    setSelectedFiles([]);
+                    setUploadDescription("");
+                    setUploadShareUserId("");
+                    setUploadShareNote("");
+                    setShowUploadModal(true);
+                  }}
+                  className="gap-2 bg-blue-600 hover:bg-blue-700 text-white shadow-sm"
+                >
+                  <Upload className="h-4 w-4" />
+                  อัปโหลด / ส่งไฟล์
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => setShowNewFolderModal(true)}
+                  className="gap-2 border-blue-200 text-blue-700 hover:bg-blue-50"
+                >
+                  <FolderPlus className="h-4 w-4" />
+                  สร้างโฟลเดอร์
+                </Button>
+              </div>
+              <div className="flex items-center gap-2 min-w-0 sm:max-w-xs flex-1 sm:flex-initial">
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                    <span className="inline-flex items-center gap-1 font-medium">
+                      <Sparkles className="h-3 w-3 text-blue-600" />
+                      พื้นที่เก็บข้อมูล
+                    </span>
+                    <span>{storagePercent}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-blue-500 to-indigo-600 rounded-full"
+                      style={{ width: `${Math.max(2, storagePercent)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 truncate">
+                    {formatBytes(storage.usedBytes)} / {formatBytes(storage.quotaBytes)}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
             {/* Search Box */}
             <div className="relative flex-1 max-w-xl">
               <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1037,6 +1318,15 @@ export default function DrivePage() {
                   <LayoutGrid className="h-4 w-4" />
                 </button>
                 <button
+                  onClick={() => setViewMode("gallery")}
+                  className={`p-1.5 rounded-md transition ${
+                    viewMode === "gallery" ? "bg-white text-blue-600 shadow-xs" : "text-slate-500"
+                  }`}
+                  title="มุมมองรูปภาพ (Gallery)"
+                >
+                  <Images className="h-4 w-4" />
+                </button>
+                <button
                   onClick={() => setViewMode("list")}
                   className={`p-1.5 rounded-md transition ${
                     viewMode === "list" ? "bg-white text-blue-600 shadow-xs" : "text-slate-500"
@@ -1046,6 +1336,7 @@ export default function DrivePage() {
                   <ListIcon className="h-4 w-4" />
                 </button>
               </div>
+            </div>
             </div>
           </CardContent>
         </Card>
@@ -1099,6 +1390,95 @@ export default function DrivePage() {
           )}
         </div>
 
+        {section === "trash" && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-sm text-amber-900">
+            <Info className="h-4 w-4 mt-0.5 shrink-0 text-amber-600" />
+            <p>
+              รายการในถังขยะจะถูกลบถาวรอัตโนมัติหลังครบ{" "}
+              <span className="font-semibold">{TRASH_RETENTION_DAYS} วัน</span>
+              {items.length === 0
+                ? " — ถังขยะว่างเปล่าในขณะนี้"
+                : " — กู้คืนก่อนครบกำหนดหากยังต้องการใช้งาน"}
+            </p>
+          </div>
+        )}
+
+        {/* Multi-select toolbar */}
+        {items.length > 0 && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition-colors ${
+              selectedIds.size > 0
+                ? "border-blue-200 bg-blue-50/90"
+                : "border-slate-200 bg-white/80"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-2 cursor-pointer select-none text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={allItemsSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someItemsSelected;
+                  }}
+                  onChange={() => (allItemsSelected ? clearSelection() : selectAllItems())}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span className="font-medium">
+                  {selectedIds.size > 0
+                    ? `เลือกแล้ว ${selectedIds.size} รายการ`
+                    : "เลือกทั้งหมด"}
+                </span>
+              </label>
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="text-xs text-slate-500 hover:text-slate-800 underline-offset-2 hover:underline"
+                >
+                  ยกเลิกการเลือก
+                </button>
+              )}
+            </div>
+
+            {selectedIds.size > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                {section === "trash" ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleBulkRestore}
+                      className="gap-1.5 text-xs text-emerald-700 border-emerald-200 hover:bg-emerald-50"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      กู้คืน ({selectedIds.size})
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      onClick={handleBulkPermanentDelete}
+                      className="gap-1.5 text-xs"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      ลบถาวร ({selectedIds.size})
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={handleBulkTrash}
+                    className="gap-1.5 text-xs"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    ย้ายไปถังขยะ ({selectedIds.size})
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Content Display */}
         {loading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -1131,7 +1511,9 @@ export default function DrivePage() {
                   : "ยังไม่มีไฟล์ในโฟลเดอร์นี้"}
               </h3>
               <p className="text-sm text-slate-500 max-w-md mt-1 mb-6">
-                คุณสามารถลากไฟล์มาวางในหน้านี้โดยตรง หรือกดปุ่มด้านล่างเพื่ออัปโหลดและส่งไฟล์ให้ผู้ใช้อื่นในระบบ
+                {section === "trash"
+                  ? `รายการที่ย้ายมาจะถูกเก็บไว้ ${TRASH_RETENTION_DAYS} วัน แล้วลบถาวรอัตโนมัติ`
+                  : "คุณสามารถลากไฟล์มาวางในหน้านี้โดยตรง หรือกดปุ่มด้านล่างเพื่ออัปโหลดและส่งไฟล์ให้ผู้ใช้อื่นในระบบ"}
               </p>
               {section === "my-drive" && (
                 <div className="flex items-center gap-3">
@@ -1154,6 +1536,104 @@ export default function DrivePage() {
               )}
             </CardContent>
           </Card>
+        ) : viewMode === "gallery" ? (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5">
+            {items.map((item) => {
+              const isSelected = selectedIds.has(item.id);
+              const thumb = thumbUrls[item.id];
+              const showImage = isImageFile(item) && thumb;
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => {
+                    if (selectedIds.size > 0) {
+                      toggleSelectItem(item.id);
+                      return;
+                    }
+                    if (item.type === "FOLDER") {
+                      if (!item.isTrashed) setCurrentFolderId(item.id);
+                      return;
+                    }
+                    handleOpenPreview(item);
+                  }}
+                  className={`group relative aspect-square rounded-xl overflow-hidden border cursor-pointer transition-all shadow-2xs hover:shadow-md ${
+                    isSelected
+                      ? "border-blue-500 ring-2 ring-blue-200"
+                      : "border-slate-200/80 hover:border-blue-300"
+                  }`}
+                  title={item.name}
+                >
+                  {/* Thumbnail / Icon */}
+                  {showImage ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={thumb}
+                      alt={item.name}
+                      className="absolute inset-0 h-full w-full object-cover"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div
+                      className={`absolute inset-0 flex items-center justify-center ${
+                        item.type === "FOLDER" ? "bg-blue-50" : "bg-slate-100"
+                      }`}
+                    >
+                      {renderFileIcon(item, "h-12 w-12")}
+                    </div>
+                  )}
+
+                  {/* Gradient + name */}
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent px-2.5 pt-8 pb-2">
+                    <p className="text-xs font-medium text-white truncate drop-shadow-sm">
+                      {item.name}
+                    </p>
+                    {section === "trash" && formatTrashCountdown(item.trashedAt) && (
+                      <p className="text-[10px] text-amber-200 truncate">
+                        {formatTrashCountdown(item.trashedAt)}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Checkbox */}
+                  <div
+                    className={`absolute top-2 left-2 z-10 ${
+                      isSelected || selectedIds.size > 0
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100"
+                    }`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={(e) => toggleSelectItem(item.id, e)}
+                      className="h-4 w-4 rounded border-white/80 bg-white/90 text-blue-600 focus:ring-blue-500 cursor-pointer shadow"
+                      aria-label={`เลือก ${item.name}`}
+                    />
+                  </div>
+
+                  {/* More actions */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDetailItem(item);
+                    }}
+                    className="absolute top-1.5 right-1.5 z-10 p-1.5 rounded-lg bg-black/40 text-white opacity-0 group-hover:opacity-100 hover:bg-black/60 transition"
+                    title="ตัวเลือกเพิ่มเติม"
+                  >
+                    <MoreVertical className="h-3.5 w-3.5" />
+                  </button>
+
+                  {isImageFile(item) && !thumb && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-slate-100 animate-pulse">
+                      <ImageIcon className="h-8 w-8 text-slate-300" />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         ) : viewMode === "grid" ? (
           <div className="space-y-6">
             {/* Folders Section */}
@@ -1162,65 +1642,144 @@ export default function DrivePage() {
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 px-1">
                   โฟลเดอร์ ({folders.length})
                 </h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
-                  {folders.map((folder) => (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+                  {folders.map((folder) => {
+                    const isSelected = selectedIds.has(folder.id);
+                    const folderColor = folder.color || "#3b82f6";
+                    const childCount = folder._count?.children || 0;
+                    const countdown =
+                      section === "trash" ? formatTrashCountdown(folder.trashedAt) : null;
+                    return (
                     <div
                       key={folder.id}
                       onClick={() => {
+                        if (selectedIds.size > 0) {
+                          toggleSelectItem(folder.id);
+                          return;
+                        }
                         if (!folder.isTrashed) setCurrentFolderId(folder.id);
                       }}
-                      className="group relative bg-white hover:bg-blue-50/40 border border-slate-200/80 hover:border-blue-300 rounded-xl p-3.5 transition-all cursor-pointer shadow-2xs hover:shadow-md flex items-center justify-between gap-3"
+                      className={`group relative flex flex-col overflow-hidden rounded-2xl border bg-white cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg ${
+                        isSelected
+                          ? "border-blue-400 ring-2 ring-blue-100 shadow-md"
+                          : "border-slate-200/80 shadow-sm hover:border-blue-200"
+                      }`}
+                      title={folder.name}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {renderFileIcon(folder, "h-8 w-8 flex-shrink-0")}
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-800 truncate">
-                            {folder.name}
-                          </p>
-                          <p className="text-xs text-slate-400 truncate">
-                            {folder._count?.children || 0} รายการ
-                            {folder.isPublic && " • สาธารณะ"}
-                            {folder.shares?.length > 0 && ` • แชร์ ${folder.shares.length} คน`}
-                          </p>
+                      {/* Cover */}
+                      <div
+                        className="relative h-28 sm:h-32 flex items-center justify-center overflow-hidden"
+                        style={{
+                          background: `linear-gradient(145deg, ${folderColor}22 0%, ${folderColor}10 45%, #f8fafc 100%)`,
+                        }}
+                      >
+                        <div
+                          className="absolute -right-6 -top-6 h-24 w-24 rounded-full opacity-30 blur-2xl"
+                          style={{ backgroundColor: folderColor }}
+                        />
+                        <div
+                          className="absolute -left-4 bottom-0 h-16 w-16 rounded-full opacity-20 blur-xl"
+                          style={{ backgroundColor: folderColor }}
+                        />
+                        <Folder
+                          className="relative h-14 w-14 drop-shadow-sm transition-transform duration-200 group-hover:scale-110"
+                          style={{ color: folderColor, fill: folderColor + "35" }}
+                        />
+
+                        <div
+                          className={`absolute top-2.5 left-2.5 z-10 ${
+                            isSelected || selectedIds.size > 0
+                              ? "opacity-100"
+                              : "opacity-0 group-hover:opacity-100"
+                          }`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={(e) => toggleSelectItem(folder.id, e)}
+                            className="h-4 w-4 rounded border-slate-300 bg-white/90 text-blue-600 shadow-sm focus:ring-blue-500 cursor-pointer"
+                            aria-label={`เลือก ${folder.name}`}
+                          />
                         </div>
+
+                        <div
+                          className="absolute top-1.5 right-1.5 z-10 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            onClick={(e) => handleToggleStar(folder, e)}
+                            className={`p-1.5 rounded-lg bg-white/90 shadow-sm hover:bg-white ${
+                              folder.isStarred ? "text-amber-400" : "text-slate-400"
+                            }`}
+                            title="ติดดาว"
+                          >
+                            <Star
+                              className="h-3.5 w-3.5"
+                              fill={folder.isStarred ? "currentColor" : "none"}
+                            />
+                          </button>
+                          {!folder.isTrashed && (
+                            <button
+                              onClick={(e) => openShareModal(folder, e)}
+                              className="p-1.5 rounded-lg bg-white/90 shadow-sm text-slate-500 hover:text-blue-600 hover:bg-white"
+                              title="แชร์โฟลเดอร์"
+                            >
+                              <Share2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setDetailItem(folder)}
+                            className="p-1.5 rounded-lg bg-white/90 shadow-sm text-slate-500 hover:bg-white"
+                            title="จัดการและดูรายละเอียด"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {folder.isStarred && (
+                          <div className="absolute bottom-2 right-2 rounded-full bg-amber-400/90 p-1 shadow-sm">
+                            <Star className="h-3 w-3 text-white" fill="currentColor" />
+                          </div>
+                        )}
                       </div>
 
-                      {/* Folder Quick Actions */}
-                      <div
-                        className="flex items-center gap-1 opacity-80 group-hover:opacity-100"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          onClick={(e) => handleToggleStar(folder, e)}
-                          className={`p-1.5 rounded-lg hover:bg-slate-100 ${
-                            folder.isStarred ? "text-amber-400" : "text-slate-400"
-                          }`}
-                          title="ติดดาว"
-                        >
-                          <Star
-                            className="h-4 w-4"
-                            fill={folder.isStarred ? "currentColor" : "none"}
-                          />
-                        </button>
-                        {!folder.isTrashed && (
-                          <button
-                            onClick={(e) => openShareModal(folder, e)}
-                            className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600"
-                            title="แชร์โฟลเดอร์"
-                          >
-                            <Share2 className="h-4 w-4" />
-                          </button>
+                      {/* Meta */}
+                      <div className="flex flex-col gap-1.5 px-3.5 py-3 border-t border-slate-100/80">
+                        <p className="text-sm font-semibold text-slate-800 line-clamp-2 leading-snug group-hover:text-blue-700 transition-colors">
+                          {folder.name}
+                        </p>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                            {childCount.toLocaleString("th-TH")} รายการ
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {folder.isPublic && (
+                              <span
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-50 text-emerald-600"
+                                title="สาธารณะ"
+                              >
+                                <Globe className="h-3 w-3" />
+                              </span>
+                            )}
+                            {folder.shares?.length > 0 && (
+                              <span
+                                className="inline-flex h-5 items-center gap-0.5 rounded-full bg-blue-50 px-1.5 text-[10px] font-medium text-blue-700"
+                                title={`แชร์ ${folder.shares.length} คน`}
+                              >
+                                <Users className="h-3 w-3" />
+                                {folder.shares.length}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {countdown && (
+                          <p className="text-[11px] font-medium text-amber-600">{countdown}</p>
                         )}
-                        <button
-                          onClick={() => setDetailItem(folder)}
-                          className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"
-                          title="จัดการและดูรายละเอียด"
-                        >
-                          <MoreVertical className="h-4 w-4" />
-                        </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1232,16 +1791,54 @@ export default function DrivePage() {
                   ไฟล์ ({files.length})
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5">
-                  {files.map((file) => (
+                  {files.map((file) => {
+                    const isSelected = selectedIds.has(file.id);
+                    return (
                     <div
                       key={file.id}
-                      onClick={() => handleOpenPreview(file)}
-                      className="group bg-white hover:bg-blue-50/20 border border-slate-200/80 hover:border-blue-300 rounded-xl p-4 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between gap-3"
+                      onClick={() => {
+                        if (selectedIds.size > 0) {
+                          toggleSelectItem(file.id);
+                          return;
+                        }
+                        handleOpenPreview(file);
+                      }}
+                      className={`group relative bg-white hover:bg-blue-50/20 border rounded-xl p-4 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between gap-3 ${
+                        isSelected
+                          ? "border-blue-400 ring-2 ring-blue-100 bg-blue-50/50"
+                          : "border-slate-200/80 hover:border-blue-300"
+                      }`}
                     >
+                      <div
+                        className={`absolute top-2.5 left-2.5 z-10 ${
+                          isSelected || selectedIds.size > 0
+                            ? "opacity-100"
+                            : "opacity-0 group-hover:opacity-100"
+                        }`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={(e) => toggleSelectItem(file.id, e)}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          aria-label={`เลือก ${file.name}`}
+                        />
+                      </div>
                       {/* Top Header */}
                       <div className="flex items-start justify-between gap-2">
-                        <div className="p-2.5 rounded-xl bg-slate-50 group-hover:bg-white transition">
-                          {renderFileIcon(file, "h-8 w-8")}
+                        <div className="p-2.5 rounded-xl bg-slate-50 group-hover:bg-white transition ml-5 overflow-hidden">
+                          {isImageFile(file) && thumbUrls[file.id] ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={thumbUrls[file.id]}
+                              alt={file.name}
+                              className="h-10 w-10 rounded-lg object-cover"
+                              loading="lazy"
+                            />
+                          ) : (
+                            renderFileIcon(file, "h-8 w-8")
+                          )}
                         </div>
                         <div
                           className="flex items-center gap-0.5"
@@ -1307,11 +1904,17 @@ export default function DrivePage() {
                         )}
                         <div className="flex items-center justify-between text-xs text-slate-400 mt-2 pt-2 border-t border-slate-100">
                           <span>{formatBytes(file.size)}</span>
-                          <span>
-                            {new Date(file.updatedAt).toLocaleDateString("th-TH", {
-                              day: "numeric",
-                              month: "short",
-                            })}
+                          <span className={section === "trash" ? "text-amber-600 font-medium" : undefined}>
+                            {section === "trash"
+                              ? formatTrashCountdown(file.trashedAt) ||
+                                new Date(file.updatedAt).toLocaleDateString("th-TH", {
+                                  day: "numeric",
+                                  month: "short",
+                                })
+                              : new Date(file.updatedAt).toLocaleDateString("th-TH", {
+                                  day: "numeric",
+                                  month: "short",
+                                })}
                           </span>
                         </div>
                       </div>
@@ -1341,7 +1944,8 @@ export default function DrivePage() {
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1353,20 +1957,58 @@ export default function DrivePage() {
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase border-b border-slate-200">
                   <tr>
+                    <th className="py-3 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allItemsSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someItemsSelected;
+                        }}
+                        onChange={() =>
+                          allItemsSelected ? clearSelection() : selectAllItems()
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        aria-label="เลือกทั้งหมด"
+                      />
+                    </th>
                     <th className="py-3 px-4">ชื่อรายการ</th>
                     <th className="py-3 px-4">เจ้าของ / ผู้ส่ง</th>
-                    <th className="py-3 px-4">แก้ไขล่าสุด</th>
+                    <th className="py-3 px-4">
+                      {section === "trash" ? "ลบถาวรใน" : "แก้ไขล่าสุด"}
+                    </th>
                     <th className="py-3 px-4">ขนาด</th>
                     <th className="py-3 px-4 text-right">จัดการ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
-                  {items.map((item) => (
+                  {items.map((item) => {
+                    const isSelected = selectedIds.has(item.id);
+                    return (
                     <tr
                       key={item.id}
-                      onClick={() => handleOpenPreview(item)}
-                      className="hover:bg-blue-50/40 cursor-pointer transition"
+                      onClick={() => {
+                        if (selectedIds.size > 0) {
+                          toggleSelectItem(item.id);
+                          return;
+                        }
+                        handleOpenPreview(item);
+                      }}
+                      className={`cursor-pointer transition ${
+                        isSelected ? "bg-blue-50/70" : "hover:bg-blue-50/40"
+                      }`}
                     >
+                      <td
+                        className="py-3 px-3 w-10"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={(e) => toggleSelectItem(item.id, e)}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          aria-label={`เลือก ${item.name}`}
+                        />
+                      </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
                           {renderFileIcon(item, "h-6 w-6 flex-shrink-0")}
@@ -1392,11 +2034,17 @@ export default function DrivePage() {
                           ? "ฉัน"
                           : item.owner?.name || item.owner?.username || "-"}
                       </td>
-                      <td className="py-3 px-4 text-xs text-slate-500">
-                        {new Date(item.updatedAt).toLocaleString("th-TH", {
-                          dateStyle: "medium",
-                          timeStyle: "short",
-                        })}
+                      <td
+                        className={`py-3 px-4 text-xs ${
+                          section === "trash" ? "text-amber-600 font-medium" : "text-slate-500"
+                        }`}
+                      >
+                        {section === "trash"
+                          ? formatTrashCountdown(item.trashedAt) || "-"
+                          : new Date(item.updatedAt).toLocaleString("th-TH", {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-500">
                         {item.type === "FOLDER" ? "-" : formatBytes(item.size)}
@@ -1446,7 +2094,8 @@ export default function DrivePage() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1706,7 +2355,7 @@ export default function DrivePage() {
                 คลิกเพื่อเลือกไฟล์ หรือลากไฟล์มาวาง
               </p>
               <p className="text-xs text-slate-500 mt-1">
-                รองรับทุกนามสกุลไฟล์ (Excel, PDF, รูปภาพ, Word, ZIP ฯลฯ สูงสุด 50MB/ไฟล์)
+                รองรับทุกนามสกุลไฟล์ (Excel, PDF, รูปภาพ, Word, ZIP ฯลฯ สูงสุด 500 MB/ไฟล์)
               </p>
             </div>
 
@@ -2357,5 +3006,19 @@ export default function DrivePage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+export default function DrivePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center justify-center min-h-[40vh] text-slate-500 text-sm">
+          กำลังโหลดคลังไฟล์...
+        </div>
+      }
+    >
+      <DrivePageInner />
+    </Suspense>
   );
 }

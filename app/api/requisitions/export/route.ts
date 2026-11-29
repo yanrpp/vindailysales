@@ -3,6 +3,7 @@ import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma";
 import { getRequestUser, parseItemTypeId } from "@/lib/location-service";
 import { lookupStoreItems } from "@/app/api/requisitions/route";
+import { locationFilterToDbName } from "@/lib/location-parser";
 
 // GET /api/requisitions/export - ส่งออกข้อมูลการเบิกตามตัวกรองปัจจุบันเป็น Excel
 export async function GET(req: NextRequest) {
@@ -18,6 +19,12 @@ export async function GET(req: NextRequest) {
       .map((s) => s.trim())
       .filter(Boolean);
     const action = searchParams.get("action")?.trim() || "";
+    const locationsParam =
+      searchParams.get("locations")?.trim() || searchParams.get("location")?.trim() || "";
+    const selectedLocations = locationsParam
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const itemTypeId = parseItemTypeId(searchParams.get("itemTypeId"));
     const search = searchParams.get("search")?.trim() || "";
 
@@ -34,6 +41,21 @@ export async function GET(req: NextRequest) {
         distinct: ["code"],
       });
       andConditions.push({ code: { in: typeCodes.map((c) => c.code) } });
+    }
+    if (selectedLocations.length) {
+      const dbLocNames = selectedLocations.map(locationFilterToDbName);
+      const locCodes = await prisma.locationItem.findMany({
+        where: {
+          location: {
+            OR: dbLocNames.map((n) => ({ name: { equals: n, mode: "insensitive" as const } })),
+          },
+        },
+        select: { code: true },
+        distinct: ["code"],
+      });
+      andConditions.push({
+        code: { in: locCodes.length ? locCodes.map((c) => c.code) : ["__no_match__"] },
+      });
     }
     if (search) {
       andConditions.push({

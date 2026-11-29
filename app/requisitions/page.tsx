@@ -37,7 +37,7 @@ import {
   History,
   MapPin,
 } from "lucide-react";
-import { ITEM_TYPES } from "@/lib/location-parser";
+import { ITEM_TYPES, formatLocationLabel } from "@/lib/location-parser";
 import {
   parseRequisitionWorkbook,
   type RequisitionParseResult,
@@ -133,7 +133,7 @@ export default function RequisitionsPage() {
   const { token, loading: authLoading } = useAuth();
 
   // ---- data & filters ----
-  const [viewMode, setViewMode] = useState<"slips" | "items">("slips");
+  const [viewMode, setViewMode] = useState<"slips" | "items">("items");
   const [requisitions, setRequisitions] = useState<RequisitionSummaryRow[]>([]);
   const [lineItems, setLineItems] = useState<RequisitionItemRow[]>([]);
   const [total, setTotal] = useState(0);
@@ -148,6 +148,10 @@ export default function RequisitionsPage() {
   const deptDropdownRef = useRef<HTMLDivElement>(null);
 
   const [activeAction, setActiveAction] = useState("");
+  const [selectedLocations, setSelectedLocations] = useState<string[]>([]);
+  const [locationSearch, setLocationSearch] = useState("");
+  const [locationDropdownOpen, setLocationDropdownOpen] = useState(false);
+  const locationDropdownRef = useRef<HTMLDivElement>(null);
   const [activeType, setActiveType] = useState<number>(0); // 0=ทั้งหมด, 1=Mainstore, 2=พัสดุ
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -162,6 +166,7 @@ export default function RequisitionsPage() {
   });
   const [deptOptions, setDeptOptions] = useState<FilterOption[]>([]);
   const [actionOptions, setActionOptions] = useState<FilterOption[]>([]);
+  const [locationOptions, setLocationOptions] = useState<FilterOption[]>([]);
   const [dateOptions, setDateOptions] = useState<DateOption[]>([]);
   const [batches, setBatches] = useState<BatchRow[]>([]);
 
@@ -204,6 +209,17 @@ export default function RequisitionsPage() {
   }, [deptDropdownOpen]);
 
   useEffect(() => {
+    if (!locationDropdownOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (locationDropdownRef.current && !locationDropdownRef.current.contains(e.target as Node)) {
+        setLocationDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [locationDropdownOpen]);
+
+  useEffect(() => {
     const t = setTimeout(() => {
       setDebouncedSearch(search.trim());
       setPage(1);
@@ -229,6 +245,7 @@ export default function RequisitionsPage() {
   );
 
   const selectedDeptsKey = selectedDepts.join(",");
+  const selectedLocationsKey = selectedLocations.join(",");
 
   const loadData = useCallback(async () => {
     if (!token) return;
@@ -243,6 +260,7 @@ export default function RequisitionsPage() {
       if (dateTo) qs.set("dateTo", dateTo);
       if (selectedDeptsKey) qs.set("departments", selectedDeptsKey);
       if (activeAction) qs.set("action", activeAction);
+      if (selectedLocationsKey) qs.set("locations", selectedLocationsKey);
       if (activeType) qs.set("itemTypeId", String(activeType));
       if (debouncedSearch) qs.set("search", debouncedSearch);
       if (sortBy) {
@@ -260,6 +278,7 @@ export default function RequisitionsPage() {
       if (data.filters) {
         setDeptOptions(data.filters.departments || []);
         setActionOptions(data.filters.actions || []);
+        setLocationOptions(data.filters.locations || []);
         setDateOptions(data.filters.dates || []);
       }
       if (data.batches) setBatches(data.batches);
@@ -277,6 +296,7 @@ export default function RequisitionsPage() {
     dateTo,
     selectedDeptsKey,
     activeAction,
+    selectedLocationsKey,
     activeType,
     debouncedSearch,
     sortBy,
@@ -309,11 +329,26 @@ export default function RequisitionsPage() {
     return q ? deptOptions.filter((d) => d.name.toLowerCase().includes(q)) : deptOptions;
   }, [deptOptions, deptSearch]);
 
+  const filteredLocationOptions = useMemo(() => {
+    const q = locationSearch.trim().toLowerCase();
+    return q
+      ? locationOptions.filter((l) => l.name.toLowerCase().includes(q))
+      : locationOptions;
+  }, [locationOptions, locationSearch]);
+
   const selectedDeptSet = useMemo(() => new Set(selectedDepts), [selectedDepts]);
+  const selectedLocationSet = useMemo(() => new Set(selectedLocations), [selectedLocations]);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const toggleDept = (name: string) => {
     setSelectedDepts((prev) =>
+      prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
+    );
+    setPage(1);
+  };
+
+  const toggleLocation = (name: string) => {
+    setSelectedLocations((prev) =>
       prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
     );
     setPage(1);
@@ -338,6 +373,8 @@ export default function RequisitionsPage() {
     setDateTo("");
     setSelectedDepts([]);
     setActiveAction("");
+    setSelectedLocations([]);
+    setLocationSearch("");
     setActiveType(0);
     setSearch("");
     setSortBy("");
@@ -346,7 +383,13 @@ export default function RequisitionsPage() {
   };
 
   const hasActiveFilter = Boolean(
-    dateFrom || dateTo || selectedDepts.length || activeAction || activeType || debouncedSearch
+    dateFrom ||
+      dateTo ||
+      selectedDepts.length ||
+      activeAction ||
+      selectedLocations.length ||
+      activeType ||
+      debouncedSearch
   );
 
   // ---- Import ----
@@ -397,6 +440,7 @@ export default function RequisitionsPage() {
       if (dateTo) qs.set("dateTo", dateTo);
       if (selectedDeptsKey) qs.set("departments", selectedDeptsKey);
       if (activeAction) qs.set("action", activeAction);
+      if (selectedLocationsKey) qs.set("locations", selectedLocationsKey);
       if (activeType) qs.set("itemTypeId", String(activeType));
       if (debouncedSearch) qs.set("search", debouncedSearch);
 
@@ -721,6 +765,99 @@ export default function RequisitionsPage() {
             </select>
           )}
 
+          {/* Location Filter (multi-select) */}
+          {locationOptions.length > 0 && (
+            <div className="relative" ref={locationDropdownRef}>
+              <button
+                type="button"
+                onClick={() => setLocationDropdownOpen((o) => !o)}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                  selectedLocations.length > 0
+                    ? "border-violet-400 bg-violet-50 text-violet-800"
+                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                <span>
+                  {selectedLocations.length === 0
+                    ? "Location: ทั้งหมด"
+                    : selectedLocations.length === 1
+                    ? selectedLocations[0]
+                    : `Location: เลือกแล้ว ${selectedLocations.length}`}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 opacity-60" />
+              </button>
+
+              {locationDropdownOpen && (
+                <div className="absolute left-0 top-10 z-30 w-[300px] max-w-[92vw] rounded-xl border border-slate-200 bg-white shadow-xl">
+                  <div className="space-y-2 border-b border-slate-100 p-2.5">
+                    <div className="relative">
+                      <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                      <Input
+                        autoFocus
+                        value={locationSearch}
+                        onChange={(e) => setLocationSearch(e.target.value)}
+                        placeholder="ค้นหา Location..."
+                        className="h-8 pl-8 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>พบ {filteredLocationOptions.length} รายการ</span>
+                      {selectedLocations.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedLocations([]);
+                            setPage(1);
+                          }}
+                          className="font-medium text-red-600 hover:underline"
+                        >
+                          ล้างทั้งหมด
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
+                    {filteredLocationOptions.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-400">ไม่พบ Location</div>
+                    ) : (
+                      filteredLocationOptions.map((l) => {
+                        const checked = selectedLocationSet.has(l.name);
+                        return (
+                          <div
+                            key={l.name}
+                            onClick={() => toggleLocation(l.name)}
+                            className={`flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
+                              checked
+                                ? "bg-violet-50 text-violet-800 font-medium"
+                                : "hover:bg-slate-50 text-slate-700"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                                  checked
+                                    ? "border-violet-600 bg-violet-600 text-white"
+                                    : "border-slate-300 bg-white"
+                                }`}
+                              >
+                                {checked && <Check className="h-2.5 w-2.5" />}
+                              </span>
+                              <span className="truncate">{l.name}</span>
+                            </div>
+                            <span className="ml-2 shrink-0 text-[10px] text-slate-400">
+                              {l.count.toLocaleString()}
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Search */}
           <div className="relative ml-auto min-w-[220px] flex-1 sm:max-w-xs">
             <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
@@ -739,8 +876,8 @@ export default function RequisitionsPage() {
           )}
         </div>
 
-        {/* Quick Date Chips + Selected Dept Chips */}
-        {(dateOptions.length > 0 || selectedDepts.length > 0) && (
+        {/* Quick Date Chips + Selected Dept/Location Chips */}
+        {(dateOptions.length > 0 || selectedDepts.length > 0 || selectedLocations.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
             {dateOptions.slice(0, 10).map((d) => {
               const active = dateFrom === d.date && dateTo === d.date;
@@ -780,6 +917,22 @@ export default function RequisitionsPage() {
                   type="button"
                   onClick={() => toggleDept(d)}
                   className="rounded-full p-0.5 hover:bg-blue-200/70"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+            {selectedLocations.map((l) => (
+              <span
+                key={l}
+                className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[11px] font-medium text-violet-800"
+              >
+                <MapPin className="h-3 w-3 opacity-70" />
+                {l}
+                <button
+                  type="button"
+                  onClick={() => toggleLocation(l)}
+                  className="rounded-full p-0.5 hover:bg-violet-200/70"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
@@ -1133,9 +1286,15 @@ export default function RequisitionsPage() {
                         {r.inRegistry ? (
                           <div className="inline-flex items-center gap-1">
                             {r.locationName && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
-                                <MapPin className="h-2.5 w-2.5 text-slate-400" />
-                                {r.locationName}
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                                  formatLocationLabel(r.locationName) === "ขอซื้อเอง"
+                                    ? "bg-violet-100 text-violet-800"
+                                    : "bg-slate-100 text-slate-700"
+                                }`}
+                              >
+                                <MapPin className="h-2.5 w-2.5 opacity-60" />
+                                {formatLocationLabel(r.locationName)}
                               </span>
                             )}
                             {r.itemTypeName && (
@@ -1283,9 +1442,15 @@ export default function RequisitionsPage() {
                         {it.inRegistry ? (
                           <div className="inline-flex items-center gap-1">
                             {it.locationName && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
-                                <MapPin className="h-2.5 w-2.5 text-slate-400" />
-                                {it.locationName}
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                                  formatLocationLabel(it.locationName) === "ขอซื้อเอง"
+                                    ? "bg-violet-100 text-violet-800"
+                                    : "bg-slate-100 text-slate-700"
+                                }`}
+                              >
+                                <MapPin className="h-2.5 w-2.5 opacity-60" />
+                                {formatLocationLabel(it.locationName)}
                               </span>
                             )}
                             {it.itemTypeName && (

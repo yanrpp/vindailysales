@@ -1,10 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { Suspense, useState, useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { useAuth } from "@/lib/auth/auth-context";
+import { isPathAllowedForUser } from "@/lib/menu-permissions";
 
 interface AppLayoutProps {
   children: React.ReactNode;
@@ -20,7 +21,7 @@ export function AppLayout({ children, title, description }: AppLayoutProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const pathname = usePathname();
   const router = useRouter();
-  const { isAuthenticated, loading } = useAuth();
+  const { isAuthenticated, loading, user } = useAuth();
   const isPublicPage = publicPages.includes(pathname) || pathname.startsWith("/drive/shared/");
 
   useEffect(() => {
@@ -52,6 +53,14 @@ export function AppLayout({ children, title, description }: AppLayoutProps) {
     }
   }, [isAuthenticated, loading, isPublicPage, pathname, router]);
 
+  // กันเข้าหน้าเมนูที่ไม่มีสิทธิ์มองเห็น
+  useEffect(() => {
+    if (loading || !isAuthenticated || isPublicPage || !user) return;
+    if (!isPathAllowedForUser(pathname, user)) {
+      router.replace("/");
+    }
+  }, [loading, isAuthenticated, isPublicPage, user, pathname, router]);
+
   if (isPublicPage) {
     return <>{children}</>;
   }
@@ -71,7 +80,9 @@ export function AppLayout({ children, title, description }: AppLayoutProps) {
     <div className="flex h-screen overflow-hidden bg-background">
       {/* Sidebar - Desktop */}
       <div className="hidden lg:block relative">
-        <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebarCollapsed} />
+        <Suspense fallback={<div className="h-screen w-64 bg-blue-50/80" />}>
+          <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebarCollapsed} />
+        </Suspense>
       </div>
 
       {/* Sidebar - Mobile (Overlay) — เต็มความกว้าง */}
@@ -82,7 +93,9 @@ export function AppLayout({ children, title, description }: AppLayoutProps) {
             onClick={() => setSidebarOpen(false)}
           />
           <div className="fixed left-0 top-0 z-50 lg:hidden">
-            <Sidebar />
+            <Suspense fallback={null}>
+              <Sidebar />
+            </Suspense>
           </div>
         </>
       )}

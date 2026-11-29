@@ -33,6 +33,13 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   allowedDevOrigins: ["192.168.1.130", "26.15.147.13"],
+  // รองรับอัปโหลดไฟล์ไดรฟ์สูงสุด 500 MB/ไฟล์
+  experimental: {
+    serverActions: {
+      bodySizeLimit: "500mb",
+    },
+    proxyClientMaxBodySize: "500mb",
+  },
   async headers() {
     return [
       {

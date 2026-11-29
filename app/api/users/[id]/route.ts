@@ -71,7 +71,7 @@ export const PUT = requireAuth(async (req) => {
     }
 
     const body = await req.json();
-    const { username, name, role, isActive } = body;
+    const { username, name, role, isActive, menuPermissions } = body;
 
     // ตรวจสอบสิทธิ์: user สามารถแก้ไขข้อมูลตัวเองได้ (ยกเว้น role) หรือ admin แก้ไขได้ทุกคน
     if (req.user.userId !== id && req.user.role !== "admin") {
@@ -81,11 +81,11 @@ export const PUT = requireAuth(async (req) => {
       );
     }
 
-    // User ปกติไม่สามารถเปลี่ยน role หรือ isActive ได้
+    // User ปกติไม่สามารถเปลี่ยน role / isActive / menuPermissions ได้
     if (req.user.role !== "admin") {
-      if (role !== undefined || isActive !== undefined) {
+      if (role !== undefined || isActive !== undefined || menuPermissions !== undefined) {
         return NextResponse.json(
-          { error: "Only admin can change role or active status" },
+          { error: "Only admin can change role, active status, or menu permissions" },
           { status: 403 }
         );
       }
@@ -103,6 +103,9 @@ export const PUT = requireAuth(async (req) => {
     if (role !== undefined && req.user.role === "admin") updates.role = role;
     if (isActive !== undefined && req.user.role === "admin")
       updates.isActive = isActive;
+    if (menuPermissions !== undefined && req.user.role === "admin") {
+      updates.menuPermissions = menuPermissions;
+    }
 
     // อัปเดต user
     const updatedUser = await updateUser(id, updates);

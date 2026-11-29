@@ -33,7 +33,7 @@ export const GET = requireAdmin(async (req) => {
 export const POST = requireAdmin(async (req) => {
   try {
     const body = await req.json();
-    const { username, password, name, role, isActive } = body;
+    const { username, password, name, role, isActive, menuPermissions } = body;
 
     // ตรวจสอบ input
     if (!username) {
@@ -73,6 +73,12 @@ export const POST = requireAdmin(async (req) => {
       role: role === "admin" ? "admin" : "user",
       isActive: isActive !== undefined ? isActive : true,
       isApproved: true, // Admin สร้าง user ใหม่จะได้รับการอนุมัติทันที
+      menuPermissions:
+        menuPermissions === undefined
+          ? null
+          : Array.isArray(menuPermissions)
+            ? menuPermissions
+            : null,
     });
 
     // ส่ง response (ไม่ส่ง password hash)

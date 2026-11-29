@@ -24,6 +24,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { User } from "@/lib/auth/user-storage";
+import {
+  APP_MENUS,
+  DEFAULT_USER_MENU_KEYS,
+  type MenuKey,
+} from "@/lib/menu-permissions";
 import { CheckCircle2 } from "lucide-react";
 
 export default function UsersPage() {
@@ -43,7 +48,34 @@ export default function UsersPage() {
     name: "",
     role: "user" as "admin" | "user",
     isActive: true,
+    menuPermissions: [...DEFAULT_USER_MENU_KEYS] as string[],
   });
+
+  const toggleMenuKey = (key: MenuKey) => {
+    setFormData((prev) => {
+      const has = prev.menuPermissions.includes(key);
+      return {
+        ...prev,
+        menuPermissions: has
+          ? prev.menuPermissions.filter((k) => k !== key)
+          : [...prev.menuPermissions, key],
+      };
+    });
+  };
+
+  const selectAllMenus = () => {
+    setFormData((prev) => ({
+      ...prev,
+      menuPermissions:
+        prev.role === "admin"
+          ? APP_MENUS.map((m) => m.key)
+          : [...DEFAULT_USER_MENU_KEYS],
+    }));
+  };
+
+  const clearAllMenus = () => {
+    setFormData((prev) => ({ ...prev, menuPermissions: [] }));
+  };
 
   // โหลดรายการ users
   const loadUsers = async () => {
@@ -112,6 +144,7 @@ export default function UsersPage() {
           name: "",
           role: "user",
           isActive: true,
+          menuPermissions: [...DEFAULT_USER_MENU_KEYS],
         });
         setSuccessMessage("สร้างผู้ใช้สำเร็จ");
         setShowSuccessModal(true);
@@ -149,6 +182,7 @@ export default function UsersPage() {
           name: "",
           role: "user",
           isActive: true,
+          menuPermissions: [...DEFAULT_USER_MENU_KEYS],
         });
         setSuccessMessage("อัปเดตข้อมูลผู้ใช้สำเร็จ");
         setShowSuccessModal(true);
@@ -217,6 +251,12 @@ export default function UsersPage() {
       name: user.name || "",
       role: user.role,
       isActive: user.isActive,
+      menuPermissions:
+        user.role === "admin"
+          ? APP_MENUS.map((m) => m.key)
+          : user.menuPermissions && user.menuPermissions.length > 0
+            ? [...user.menuPermissions]
+            : [...DEFAULT_USER_MENU_KEYS],
     });
     setShowCreateForm(false);
   };
@@ -320,12 +360,23 @@ export default function UsersPage() {
                   <select
                     id="role"
                     value={formData.role}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const role = e.target.value as "admin" | "user";
                       setFormData({
                         ...formData,
-                        role: e.target.value as "admin" | "user",
-                      })
-                    }
+                        role,
+                        menuPermissions:
+                          role === "admin"
+                            ? APP_MENUS.map((m) => m.key)
+                            : formData.menuPermissions.filter((k) =>
+                                DEFAULT_USER_MENU_KEYS.includes(k as MenuKey)
+                              ).length > 0
+                              ? formData.menuPermissions.filter((k) =>
+                                  DEFAULT_USER_MENU_KEYS.includes(k as MenuKey)
+                                )
+                              : [...DEFAULT_USER_MENU_KEYS],
+                      });
+                    }}
                     className="h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                   >
                     <option value="user">User</option>
@@ -352,6 +403,82 @@ export default function UsersPage() {
                 </div>
               </div>
 
+              <div className="space-y-3 rounded-lg border border-blue-100 bg-blue-50/40 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <Label className="text-sm font-semibold text-slate-800">
+                      สิทธิ์การมองเห็นเมนู
+                    </Label>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {formData.role === "admin"
+                        ? "Admin เห็นเมนูทั้งหมดโดยอัตโนมัติ"
+                        : "เลือกเมนูที่ผู้ใช้นี้สามารถเห็นและเข้าถึงได้"}
+                    </p>
+                  </div>
+                  {formData.role !== "admin" && (
+                    <div className="flex gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="text-xs h-8"
+                        onClick={selectAllMenus}
+                      >
+                        เลือกทั้งหมด
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="text-xs h-8"
+                        onClick={clearAllMenus}
+                      >
+                        ล้างทั้งหมด
+                      </Button>
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {APP_MENUS.map((menu) => {
+                    const isAdminOnly = "requireAdmin" in menu && menu.requireAdmin;
+                    const checked =
+                      formData.role === "admin" ||
+                      formData.menuPermissions.includes(menu.key);
+                    const disabled = formData.role === "admin" || isAdminOnly;
+                    return (
+                      <label
+                        key={menu.key}
+                        className={`flex items-start gap-2.5 rounded-md border px-3 py-2 text-sm ${
+                          disabled
+                            ? "border-slate-100 bg-slate-50 text-slate-400 cursor-not-allowed"
+                            : checked
+                              ? "border-blue-200 bg-white text-slate-800 cursor-pointer"
+                              : "border-slate-200 bg-white text-slate-700 cursor-pointer hover:border-blue-200"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={() => {
+                            if (!disabled) toggleMenuKey(menu.key);
+                          }}
+                        />
+                        <span className="leading-snug">
+                          {menu.label}
+                          {isAdminOnly && (
+                            <span className="block text-[11px] text-slate-400">
+                              สำหรับ Admin เท่านั้น
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="flex gap-2">
                 <Button type="submit">
                   {editingUser ? "บันทึกการแก้ไข" : "สร้างผู้ใช้"}
@@ -367,6 +494,7 @@ export default function UsersPage() {
                       name: "",
                       role: "user",
                       isActive: true,
+                      menuPermissions: [...DEFAULT_USER_MENU_KEYS],
                     });
                   }}
                 >
@@ -409,6 +537,7 @@ export default function UsersPage() {
                     <TableHead>User Name</TableHead>
                     <TableHead>ชื่อ</TableHead>
                     <TableHead>บทบาท</TableHead>
+                    <TableHead>เมนูที่เห็น</TableHead>
                     <TableHead>สถานะ</TableHead>
                     <TableHead>การอนุมัติ</TableHead>
                     <TableHead>สร้างเมื่อ</TableHead>
@@ -433,6 +562,15 @@ export default function UsersPage() {
                           }`}
                         >
                           {user.role === "admin" ? "Admin" : "User"}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <span className="inline-flex items-center rounded-full px-2 py-1 text-xs font-medium bg-blue-50 text-blue-800">
+                          {user.role === "admin"
+                            ? "ทั้งหมด"
+                            : user.menuPermissions && user.menuPermissions.length > 0
+                              ? `${user.menuPermissions.length} เมนู`
+                              : `${DEFAULT_USER_MENU_KEYS.length} เมนู (ค่าเริ่มต้น)`}
                         </span>
                       </TableCell>
                       <TableCell>

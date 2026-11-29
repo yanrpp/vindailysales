@@ -1,6 +1,48 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getRequestUser, parseItemTypeId } from "@/lib/location-service";
+import { formatLocationLabel, locationFilterToDbName } from "@/lib/location-parser";
+
+/** นับจำนวนแถวใบเบิกต่อ Location (ตามรหัสสินค้าที่ผูกทะเบียน ITEMSTORE) */
+async function buildLocationFilterOptions(): Promise<{ name: string; count: number }[]> {
+  const [locItems, codeCounts] = await Promise.all([
+    prisma.locationItem.findMany({
+      select: { code: true, location: { select: { name: true } } },
+    }),
+    prisma.departmentRequisition.groupBy({
+      by: ["code"],
+      _count: { _all: true },
+    }),
+  ]);
+
+  // เลือก Location หลักของแต่ละรหัส (ให้ความสำคัญกับที่ไม่ใช่ขอซื้อเอง)
+  const primaryLocByCode = new Map<string, string>();
+  for (const item of locItems) {
+    const label = formatLocationLabel(item.location?.name || "NONE");
+    const existing = primaryLocByCode.get(item.code);
+    if (!existing) {
+      primaryLocByCode.set(item.code, label);
+    } else if (existing === "ขอซื้อเอง" && label !== "ขอซื้อเอง") {
+      primaryLocByCode.set(item.code, label);
+    }
+  }
+
+  const map = new Map<string, number>();
+  for (const row of codeCounts) {
+    const loc = primaryLocByCode.get(row.code);
+    if (!loc) continue;
+    map.set(loc, (map.get(loc) || 0) + row._count._all);
+  }
+
+  return Array.from(map.entries())
+    .map(([name, count]) => ({ name, count }))
+    .filter((x) => x.count > 0)
+    .sort((a, b) => {
+      if (a.name === "ขอซื้อเอง") return -1;
+      if (b.name === "ขอซื้อเอง") return 1;
+      return a.name.localeCompare(b.name, "th");
+    });
+}
 
 export interface LinkedStoreItem {
   code: string;
@@ -28,7 +70,7 @@ export async function lookupStoreItems(codes: string[]): Promise<Map<string, Lin
   const map = new Map<string, LinkedStoreItem>();
   for (const r of rows) {
     const existing = map.get(r.code);
-    const locName = r.location?.name || "NONE";
+    const locName = formatLocationLabel(r.location?.name || "NONE");
     if (!existing) {
       map.set(r.code, {
         code: r.code,
@@ -41,8 +83,8 @@ export async function lookupStoreItems(codes: string[]): Promise<Map<string, Lin
       });
     } else {
       if (!existing.locations.includes(locName)) existing.locations.push(locName);
-      // ให้ความสำคัญกับ Location ที่ไม่ใช่ NONE เป็นตัวหลัก
-      if (existing.locationName.toUpperCase() === "NONE" && locName.toUpperCase() !== "NONE") {
+      // ให้ความสำคัญกับ Location ที่ไม่ใช่ "ขอซื้อเอง" (เดิม NONE) เป็นตัวหลัก
+      if (existing.locationName === "ขอซื้อเอง" && locName !== "ขอซื้อเอง") {
         existing.locationName = locName;
         existing.name = r.name;
         existing.unit = r.unit;
@@ -128,6 +170,12 @@ export async function GET(req: NextRequest) {
       .map((s) => s.trim())
       .filter(Boolean);
     const action = searchParams.get("action")?.trim() || "";
+    const locationsParam =
+      searchParams.get("locations")?.trim() || searchParams.get("location")?.trim() || "";
+    const selectedLocations = locationsParam
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const itemTypeId = parseItemTypeId(searchParams.get("itemTypeId"));
     const search = searchParams.get("search")?.trim() || "";
     const sortBy = searchParams.get("sortBy") || "";
@@ -160,6 +208,23 @@ export async function GET(req: NextRequest) {
         distinct: ["code"],
       });
       andConditions.push({ code: { in: typeCodes.map((c) => c.code) } });
+    }
+
+    // กรองตาม Location หลายรายการ / ขอซื้อเอง (NONE)
+    if (selectedLocations.length) {
+      const dbLocNames = selectedLocations.map(locationFilterToDbName);
+      const locCodes = await prisma.locationItem.findMany({
+        where: {
+          location: {
+            OR: dbLocNames.map((n) => ({ name: { equals: n, mode: "insensitive" as const } })),
+          },
+        },
+        select: { code: true },
+        distinct: ["code"],
+      });
+      andConditions.push({
+        code: { in: locCodes.length ? locCodes.map((c) => c.code) : ["__no_match__"] },
+      });
     }
 
     // ค้นหาครอบคลุมทั้งใบเบิก หน่วยงาน รหัส ชื่อในไฟล์ และชื่อในทะเบียน ITEMSTORE
@@ -215,6 +280,7 @@ export async function GET(req: NextRequest) {
         allDepts,
         allActions,
         allDates,
+        allLocations,
         batches,
       ] = await Promise.all([
         prisma.departmentRequisition.count({ where }),
@@ -242,6 +308,7 @@ export async function GET(req: NextRequest) {
           _count: { _all: true },
           orderBy: { requestDate: "desc" },
         }),
+        buildLocationFilterOptions(),
         prisma.requisitionBatch.findMany({ orderBy: { createdAt: "desc" }, take: 20 }),
       ]);
 
@@ -284,6 +351,7 @@ export async function GET(req: NextRequest) {
         filters: {
           departments: allDepts.map((d) => ({ name: d.department, count: d._count._all })),
           actions: allActions.map((a) => ({ name: a.action, count: a._count._all })),
+          locations: allLocations,
           dates: allDates.map((d) => ({
             date: d.requestDate.toISOString().slice(0, 10),
             count: d._count._all,
@@ -294,7 +362,7 @@ export async function GET(req: NextRequest) {
     }
 
     // ---- 2B. Grouped slip mode (default: 1 เรคคอร์ด = 1 ใบเบิก) ----
-    const [grouped, allDepts, allActions, allDates, batches] = await Promise.all([
+    const [grouped, allDepts, allActions, allDates, allLocations, batches] = await Promise.all([
       prisma.departmentRequisition.groupBy({
         by: ["requisitionNo", "requestDate", "department", "action"],
         where,
@@ -317,6 +385,7 @@ export async function GET(req: NextRequest) {
         _count: { _all: true },
         orderBy: { requestDate: "desc" },
       }),
+      buildLocationFilterOptions(),
       prisma.requisitionBatch.findMany({
         orderBy: { createdAt: "desc" },
         take: 20,
@@ -376,6 +445,7 @@ export async function GET(req: NextRequest) {
       filters: {
         departments: allDepts.map((d) => ({ name: d.department, count: d._count._all })),
         actions: allActions.map((a) => ({ name: a.action, count: a._count._all })),
+        locations: allLocations,
         dates: allDates.map((d) => ({
           date: d.requestDate.toISOString().slice(0, 10),
           count: d._count._all,

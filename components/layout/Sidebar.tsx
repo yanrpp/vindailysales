@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth/auth-context";
+import { canSeeMenu, type MenuKey } from "@/lib/menu-permissions";
 import {
   UploadCloud,
   Package,
@@ -22,6 +23,10 @@ import {
   ClipboardList,
   PanelLeftClose,
   PanelLeftOpen,
+  Send,
+  Clock,
+  Star,
+  Trash2,
 } from "lucide-react";
 
 interface SubMenuItem {
@@ -31,6 +36,7 @@ interface SubMenuItem {
 }
 
 interface MenuItem {
+  key: MenuKey;
   href?: string;
   label: string;
   icon?: React.ReactNode;
@@ -41,12 +47,14 @@ interface MenuItem {
 
 const menuItems: MenuItem[] = [
   {
+    key: "dashboard",
     href: "/",
     label: "Dashboard",
     icon: <BarChart3 className="h-5 w-5" />,
     requireAuth: false,
   },
   {
+    key: "inventory-master",
     label: "นำเข้าและวิเคราะห์รายงาน",
     icon: <UploadCloud className="h-5 w-5" />,
     requireAuth: false,
@@ -64,30 +72,66 @@ const menuItems: MenuItem[] = [
     ],
   },
   {
-    href: "/drive",
+    key: "drive",
     label: "คลังไฟล์ & รับ-ส่งไฟล์",
     icon: <HardDrive className="h-5 w-5" />,
     requireAuth: true,
+    submenu: [
+      {
+        href: "/drive",
+        label: "ไดรฟ์ของฉัน",
+        icon: <HardDrive className="h-4 w-4" />,
+      },
+      {
+        href: "/drive?section=shared-with-me",
+        label: "ไฟล์ที่ส่งถึงฉัน",
+        icon: <Users className="h-4 w-4" />,
+      },
+      {
+        href: "/drive?section=shared-by-me",
+        label: "ไฟล์ที่ฉันส่ง/แชร์",
+        icon: <Send className="h-4 w-4" />,
+      },
+      {
+        href: "/drive?section=recent",
+        label: "ไฟล์ล่าสุด",
+        icon: <Clock className="h-4 w-4" />,
+      },
+      {
+        href: "/drive?section=starred",
+        label: "ติดดาว",
+        icon: <Star className="h-4 w-4" />,
+      },
+      {
+        href: "/drive?section=trash",
+        label: "ถังขยะ",
+        icon: <Trash2 className="h-4 w-4" />,
+      },
+    ],
   },
   {
+    key: "locations",
     href: "/locations",
     label: "ทะเบียน ITEMSTORE",
     icon: <MapPin className="h-5 w-5" />,
     requireAuth: true,
   },
   {
+    key: "requisitions",
     href: "/requisitions",
     label: "การเบิกหน่วยงานรายวัน",
     icon: <ClipboardList className="h-5 w-5" />,
     requireAuth: true,
   },
   {
+    key: "maxmin",
     href: "/maxmin",
     label: "รายการข้อมูล Max Min",
     icon: <Database className="h-5 w-5" />,
     requireAuth: true,
   },
   {
+    key: "non-moving",
     href: "/inventory/non-moving",
     label: "สินค้าไม่เคลื่อนไหว",
     icon: <PackageX className="h-5 w-5" />,
@@ -111,6 +155,7 @@ const menuItems: MenuItem[] = [
     ],
   },
   {
+    key: "users",
     href: "/users",
     label: "จัดการผู้ใช้",
     icon: <Users className="h-5 w-5" />,
@@ -124,19 +169,42 @@ interface SidebarProps {
   onToggleCollapse?: () => void;
 }
 
+function matchSubmenuHref(
+  href: string,
+  pathname: string,
+  searchParams: URLSearchParams
+): boolean {
+  const [path, query = ""] = href.split("?");
+  if (pathname !== path) {
+    return pathname.startsWith(path + "/") && !query;
+  }
+
+  const hrefParams = new URLSearchParams(query);
+  const hrefSection = hrefParams.get("section");
+  const currentSection = searchParams.get("section") || "my-drive";
+
+  if (!hrefSection) {
+    return currentSection === "my-drive";
+  }
+  return currentSection === hrefSection;
+}
+
 export function Sidebar({ collapsed = false, onToggleCollapse }: SidebarProps) {
   const pathname = usePathname();
-  const { isAuthenticated, isAdmin } = useAuth();
+  const searchParams = useSearchParams();
+  const { isAuthenticated, isAdmin, user } = useAuth();
   const [openSubmenus, setOpenSubmenus] = useState<Set<string>>(() => {
     const initialOpen = new Set<string>();
     menuItems.forEach((item) => {
       if (item.submenu) {
-        const hasActiveSubmenu = item.submenu.some(
-          (subItem) => pathname === subItem.href || pathname.startsWith(subItem.href + "/")
-        );
+        const hasActiveSubmenu = item.submenu.some((subItem) => {
+          const [path] = subItem.href.split("?");
+          return pathname === path || pathname.startsWith(path + "/");
+        });
         if (
           hasActiveSubmenu ||
-          (item.label === "นำเข้าและวิเคราะห์รายงาน" && pathname.startsWith("/inventory-master"))
+          (item.label === "นำเข้าและวิเคราะห์รายงาน" && pathname.startsWith("/inventory-master")) ||
+          (item.key === "drive" && pathname === "/drive")
         ) {
           initialOpen.add(item.label);
         }
@@ -162,8 +230,8 @@ export function Sidebar({ collapsed = false, onToggleCollapse }: SidebarProps) {
 
   const isSubmenuActive = (item: MenuItem) => {
     if (!item.submenu) return false;
-    return item.submenu.some(
-      (subItem) => pathname === subItem.href || pathname.startsWith(subItem.href + "/")
+    return item.submenu.some((subItem) =>
+      matchSubmenuHref(subItem.href, pathname, searchParams)
     );
   };
 
@@ -220,6 +288,7 @@ export function Sidebar({ collapsed = false, onToggleCollapse }: SidebarProps) {
             .filter((item) => {
               if (item.requireAuth && !isAuthenticated) return false;
               if (item.requireAdmin && !isAdmin) return false;
+              if (!canSeeMenu(user, item.key)) return false;
               return true;
             })
             .map((item) => {
@@ -257,7 +326,11 @@ export function Sidebar({ collapsed = false, onToggleCollapse }: SidebarProps) {
                       {isSubmenuOpen && (
                         <div className="ml-4 mt-1 space-y-1 border-l-2 border-blue-200 pl-2">
                           {item.submenu?.map((subItem) => {
-                            const isSubActive = pathname === subItem.href;
+                            const isSubActive = matchSubmenuHref(
+                              subItem.href,
+                              pathname,
+                              searchParams
+                            );
                             const isPasduSub = subItem.href.includes("/vesaphan");
                             return (
                               <Link

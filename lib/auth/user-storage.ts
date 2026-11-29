@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { normalizeMenuPermissions } from "@/lib/menu-permissions";
 
 export interface User {
   id: string;
@@ -10,6 +11,8 @@ export interface User {
   updatedAt: string;
   isActive: boolean;
   isApproved: boolean;
+  /** null = ยังไม่กำหนด (ใช้ค่าเริ่มต้น); string[] = เมนูที่มองเห็นได้ */
+  menuPermissions?: string[] | null;
   lastLogin?: string;
 }
 
@@ -68,6 +71,10 @@ export async function createUser(
         role: userData.role,
         isActive: userData.isActive,
         isApproved: userData.isApproved !== undefined ? userData.isApproved : false,
+        menuPermissions:
+          userData.menuPermissions === undefined
+            ? null
+            : normalizeMenuPermissions(userData.menuPermissions),
       },
     });
 
@@ -102,6 +109,12 @@ export async function updateUser(
     if (updates.role !== undefined) updateData.role = updates.role;
     if (updates.isActive !== undefined) updateData.isActive = updates.isActive;
     if (updates.isApproved !== undefined) updateData.isApproved = updates.isApproved;
+    if (updates.menuPermissions !== undefined) {
+      updateData.menuPermissions =
+        updates.menuPermissions === null
+          ? null
+          : normalizeMenuPermissions(updates.menuPermissions);
+    }
     if (updates.lastLogin !== undefined) {
       updateData.lastLogin = updates.lastLogin ? new Date(updates.lastLogin) : null;
     }
@@ -174,6 +187,7 @@ function mapPrismaUserToUser(data: any): User {
     updatedAt: data.updatedAt ? new Date(data.updatedAt).toISOString() : new Date().toISOString(),
     isActive: data.isActive !== undefined ? data.isActive : true,
     isApproved: data.isApproved !== undefined ? data.isApproved : false,
+    menuPermissions: normalizeMenuPermissions(data.menuPermissions),
     lastLogin: data.lastLogin ? new Date(data.lastLogin).toISOString() : undefined,
   };
 }

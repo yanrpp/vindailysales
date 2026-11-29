@@ -8,14 +8,31 @@ import {
   isVercelBlobConfigured,
   uploadToVercelBlob,
   deleteFromVercelBlob,
+  purgeExpiredTrashItems,
+  TRASH_RETENTION_DAYS,
 } from "@/lib/drive-utils";
 import crypto from "crypto";
+
+export const runtime = "nodejs";
+export const maxDuration = 300;
+
+/** ขนาดไฟล์สูงสุดต่อการอัปโหลด */
+export const DRIVE_MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
+export const DRIVE_MAX_FILE_SIZE_LABEL = "500 MB";
 
 // GET /api/drive - ดึงรายการไฟล์และโฟลเดอร์ตามหมวดหมู่ (My Drive, Shared with me, Shared by me, Starred, Trash, Recent)
 export const GET = requireAuth(async (req: AuthRequest) => {
   try {
     const userId = req.user!.userId;
     const { searchParams } = new URL(req.url);
+
+    // เคลียร์ถังขยะอัตโนมัติหลังครบกำหนด (ไม่บล็อกการโหลดถ้าล้มเหลว)
+    let purgedTrashCount = 0;
+    try {
+      purgedTrashCount = await purgeExpiredTrashItems(userId);
+    } catch (purgeErr) {
+      console.warn("purgeExpiredTrashItems failed:", purgeErr);
+    }
 
     const section = searchParams.get("section") || "my-drive"; // "my-drive" | "shared-with-me" | "shared-by-me" | "starred" | "trash" | "recent"
     const parentId = searchParams.get("parentId") || null;
@@ -240,6 +257,10 @@ export const GET = requireAuth(async (req: AuthRequest) => {
         quotaBytes,
         totalFilesCount,
       },
+      trash: {
+        retentionDays: TRASH_RETENTION_DAYS,
+        purgedCount: purgedTrashCount,
+      },
     });
   } catch (error: any) {
     console.error("GET /api/drive error:", error);
@@ -307,16 +328,24 @@ export const POST = requireAuth(async (req: AuthRequest) => {
         );
       }
 
-      const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB per file (รองรับไฟล์ขนาดใหญ่ผ่าน Vercel Blob)
       const createdItems = [];
+      const oversized = files.filter((f) => f.size > DRIVE_MAX_FILE_SIZE_BYTES);
+      if (oversized.length > 0) {
+        const names = oversized
+          .map((f) => `"${f.name}" (${(f.size / (1024 * 1024)).toFixed(1)} MB)`)
+          .join(", ");
+        return NextResponse.json(
+          {
+            error: `ไฟล์มีขนาดเกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์: ${names}`,
+            code: "FILE_TOO_LARGE",
+            maxBytes: DRIVE_MAX_FILE_SIZE_BYTES,
+            files: oversized.map((f) => ({ name: f.name, size: f.size })),
+          },
+          { status: 413 }
+        );
+      }
 
       for (const file of files) {
-        if (file.size > MAX_FILE_SIZE) {
-          return NextResponse.json(
-            { error: `ไฟล์ "${file.name}" มีขนาดเกิน 100 MB` },
-            { status: 400 }
-          );
-        }
 
         const arrayBuffer = await file.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
@@ -403,8 +432,32 @@ export const POST = requireAuth(async (req: AuthRequest) => {
     );
   } catch (error: any) {
     console.error("POST /api/drive error:", error);
+    const msg = String(error?.message || "");
+    if (
+      error?.code === "FST_ERR_CTP_BODY_TOO_LARGE" ||
+      /body.*too large|payload.*too large|Entity Too Large|413/i.test(msg)
+    ) {
+      return NextResponse.json(
+        {
+          error: `ขนาดคำขอใหญ่เกินไป (จำกัด ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์) — ลองอัปโหลดทีละไฟล์หรือลดขนาดไฟล์`,
+          code: "BODY_TOO_LARGE",
+        },
+        { status: 413 }
+      );
+    }
+    if (/ENOSPC|no space/i.test(msg)) {
+      return NextResponse.json(
+        { error: "พื้นที่จัดเก็บเต็ม ไม่สามารถบันทึกไฟล์ได้", code: "STORAGE_FULL" },
+        { status: 507 }
+      );
+    }
     return NextResponse.json(
-      { error: error.message || "เกิดข้อผิดพลาดในการบันทึกไฟล์" },
+      {
+        error: msg
+          ? `อัปโหลดไม่สำเร็จ: ${msg}`
+          : "เกิดข้อผิดพลาดในการบันทึกไฟล์",
+        code: "UPLOAD_FAILED",
+      },
       { status: 500 }
     );
   }

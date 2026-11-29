@@ -12,16 +12,18 @@ datasource db {
 
 // 1. User & Authentication
 model User {
-  id           String    @id @default(uuid())
-  username     String    @unique
-  name         String?
-  passwordHash String    @map("password_hash")
-  role         String    @default("user") // "admin" | "user"
-  isActive     Boolean   @default(true) @map("is_active")
-  isApproved   Boolean   @default(false) @map("is_approved")
-  lastLogin    DateTime? @map("last_login")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  id              String    @id @default(uuid())
+  username        String    @unique
+  name            String?
+  passwordHash    String    @map("password_hash")
+  role            String    @default("user") // "admin" | "user"
+  isActive        Boolean   @default(true) @map("is_active")
+  isApproved      Boolean   @default(false) @map("is_approved")
+  /** รายการคีย์เมนูที่มองเห็นได้ (Json string[]) — null = ใช้ค่าเริ่มต้นตามบทบาท */
+  menuPermissions Json?     @map("menu_permissions")
+  lastLogin       DateTime? @map("last_login")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
 
   driveItems        DriveItem[]      @relation("OwnedDriveItems")
   driveSharesToMe   DriveShare[]     @relation("SharedWithUser")

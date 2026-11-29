@@ -6,9 +6,85 @@ import path from "path";
 
 export const LOCAL_STORAGE_DIR = path.join(process.cwd(), "uploads", "drive");
 
+/** จำนวนวันที่เก็บไฟล์ในถังขยะก่อนลบถาวรอัตโนมัติ */
+export const TRASH_RETENTION_DAYS = 7;
+
 // ตรวจสอบว่ามีการเชื่อมต่อ Vercel Blob Token หรือไม่
 export function isVercelBlobConfigured(): boolean {
   return Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+}
+
+/** ดึงลูกหลานทั้งหมดของโฟลเดอร์ (สำหรับลบไฟล์แนบก่อน cascade) */
+async function collectDescendantStorage(
+  folderId: string
+): Promise<{ id: string; localPath: string | null; blobUrl: string | null }[]> {
+  const result: { id: string; localPath: string | null; blobUrl: string | null }[] = [];
+  const queue = [folderId];
+  let depth = 0;
+  while (queue.length > 0 && depth < 20) {
+    const batch = await prisma.driveItem.findMany({
+      where: { parentId: { in: queue } },
+      select: { id: true, localPath: true, blobUrl: true, type: true },
+    });
+    queue.length = 0;
+    for (const child of batch) {
+      result.push({
+        id: child.id,
+        localPath: child.localPath,
+        blobUrl: child.blobUrl,
+      });
+      if (child.type === "FOLDER") queue.push(child.id);
+    }
+    depth += 1;
+  }
+  return result;
+}
+
+/**
+ * ลบถาวรรายการในถังขยะที่เกิน TRASH_RETENTION_DAYS วัน
+ * @param ownerId ถ้าส่งมาจะลบเฉพาะของ user นั้น
+ */
+export async function purgeExpiredTrashItems(ownerId?: string): Promise<number> {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - TRASH_RETENTION_DAYS);
+
+  const expired = await prisma.driveItem.findMany({
+    where: {
+      isTrashed: true,
+      trashedAt: { lte: cutoff },
+      ...(ownerId ? { ownerId } : {}),
+    },
+    select: { id: true, type: true, localPath: true, blobUrl: true },
+  });
+
+  let deleted = 0;
+  for (const item of expired) {
+    const toClean = [
+      { localPath: item.localPath, blobUrl: item.blobUrl },
+      ...(item.type === "FOLDER" ? await collectDescendantStorage(item.id) : []),
+    ];
+
+    for (const entry of toClean) {
+      if (entry.localPath) await deleteLocalDiskBackup(entry.localPath);
+      if (entry.blobUrl) await deleteFromVercelBlob(entry.blobUrl);
+    }
+
+    await prisma.driveItem.delete({ where: { id: item.id } });
+    deleted += 1;
+  }
+
+  return deleted;
+}
+
+/** จำนวนวันที่เหลือก่อนถูกลบถาวรจากถังขยะ */
+export function getTrashDaysRemaining(trashedAt: Date | string | null | undefined): number | null {
+  if (!trashedAt) return null;
+  const start = typeof trashedAt === "string" ? new Date(trashedAt) : trashedAt;
+  if (isNaN(start.getTime())) return null;
+  const expires = new Date(start);
+  expires.setDate(expires.getDate() + TRASH_RETENTION_DAYS);
+  const ms = expires.getTime() - Date.now();
+  return Math.max(0, Math.ceil(ms / (1000 * 60 * 60 * 24)));
 }
 
 // อัปโหลดไฟล์ไปยัง Vercel Blob Storage (รองรับฟรี 500 GB บน Vercel Pro)
