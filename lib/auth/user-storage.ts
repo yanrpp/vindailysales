@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { normalizeMenuPermissions } from "@/lib/menu-permissions";
 
@@ -63,6 +64,11 @@ export async function createUser(
       throw new Error("Username already exists");
     }
 
+    const menuPerms =
+      userData.menuPermissions === undefined
+        ? undefined
+        : normalizeMenuPermissions(userData.menuPermissions);
+
     const created = await prisma.user.create({
       data: {
         username: userData.username,
@@ -71,10 +77,12 @@ export async function createUser(
         role: userData.role,
         isActive: userData.isActive,
         isApproved: userData.isApproved !== undefined ? userData.isApproved : false,
-        menuPermissions:
-          userData.menuPermissions === undefined
-            ? null
-            : normalizeMenuPermissions(userData.menuPermissions),
+        ...(menuPerms === undefined
+          ? {}
+          : {
+              menuPermissions:
+                menuPerms === null ? Prisma.DbNull : menuPerms,
+            }),
       },
     });
 
@@ -110,10 +118,9 @@ export async function updateUser(
     if (updates.isActive !== undefined) updateData.isActive = updates.isActive;
     if (updates.isApproved !== undefined) updateData.isApproved = updates.isApproved;
     if (updates.menuPermissions !== undefined) {
+      const menuPerms = normalizeMenuPermissions(updates.menuPermissions);
       updateData.menuPermissions =
-        updates.menuPermissions === null
-          ? null
-          : normalizeMenuPermissions(updates.menuPermissions);
+        menuPerms === null ? Prisma.DbNull : menuPerms;
     }
     if (updates.lastLogin !== undefined) {
       updateData.lastLogin = updates.lastLogin ? new Date(updates.lastLogin) : null;

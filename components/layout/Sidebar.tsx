@@ -262,7 +262,7 @@ export function Sidebar({ collapsed = false, onToggleCollapse }: SidebarProps) {
               <span className="text-[10px] font-black tracking-tight text-[#003B7E]">TAK</span>
             </div>
             {!collapsed && (
-              <span className="text-lg font-semibold text-white truncate">Drug Management</span>
+              <span className="text-lg font-semibold text-white truncate">My managements</span>
             )}
           </Link>
           {onToggleCollapse && (
