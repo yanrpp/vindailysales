@@ -6,6 +6,7 @@ export interface User {
   id: string;
   username: string;
   name?: string;
+  email?: string;
   passwordHash: string;
   role: "admin" | "user";
   createdAt: string;
@@ -73,6 +74,7 @@ export async function createUser(
       data: {
         username: userData.username,
         name: userData.name || null,
+        email: userData.email?.trim() || null,
         passwordHash: userData.passwordHash,
         role: userData.role,
         isActive: userData.isActive,
@@ -113,6 +115,7 @@ export async function updateUser(
     const updateData: any = {};
     if (updates.username !== undefined) updateData.username = updates.username;
     if (updates.name !== undefined) updateData.name = updates.name;
+    if (updates.email !== undefined) updateData.email = updates.email?.trim() || null;
     if (updates.passwordHash !== undefined) updateData.passwordHash = updates.passwordHash;
     if (updates.role !== undefined) updateData.role = updates.role;
     if (updates.isActive !== undefined) updateData.isActive = updates.isActive;
@@ -188,6 +191,7 @@ function mapPrismaUserToUser(data: any): User {
     id: data.id,
     username: data.username,
     name: data.name || undefined,
+    email: data.email || undefined,
     passwordHash: data.passwordHash,
     role: (data.role as "admin" | "user") || "user",
     createdAt: data.createdAt ? new Date(data.createdAt).toISOString() : new Date().toISOString(),

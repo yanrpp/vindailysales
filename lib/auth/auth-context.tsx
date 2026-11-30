@@ -8,7 +8,7 @@ interface AuthContextType {
   token: string | null;
   loading: boolean;
   login: (username: string, password: string) => Promise<void>;
-  register: (username: string, password: string, name?: string) => Promise<void>;
+  register: (username: string, password: string, name?: string, email?: string) => Promise<void>;
   logout: () => void;
   updateUser: (userData: Partial<User>) => void;
   isAuthenticated: boolean;
@@ -121,14 +121,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Register
-  const register = async (username: string, password: string, name?: string) => {
+  const register = async (username: string, password: string, name?: string, email?: string) => {
     try {
       const response = await fetch("/api/auth/register", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ username, password, name }),
+        body: JSON.stringify({ username, password, name, email }),
       });
 
       const data = await response.json();
@@ -143,7 +143,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (data.success && data.pendingApproval) {
         // ไม่เก็บ token และ user เพราะยังไม่ได้รับการอนุมัติ
         // ใช้ Promise.reject แทน throw เพื่อไม่ให้ log ใน console
-        const error = new Error(data.message || "Your account is pending approval from an administrator.");
+        const error = new Error(data.message || "Your account is pending approval from an administrator.") as Error & {
+          pendingApproval?: boolean;
+        };
+        error.pendingApproval = true;
         return Promise.reject(error);
       }
 

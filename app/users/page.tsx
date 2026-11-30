@@ -536,6 +536,7 @@ export default function UsersPage() {
                   <TableRow>
                     <TableHead>User Name</TableHead>
                     <TableHead>ชื่อ</TableHead>
+                    <TableHead>อีเมล</TableHead>
                     <TableHead>บทบาท</TableHead>
                     <TableHead>เมนูที่เห็น</TableHead>
                     <TableHead>สถานะ</TableHead>
@@ -552,6 +553,9 @@ export default function UsersPage() {
                       </TableCell>
                       <TableCell>
                         {user.name || "-"}
+                      </TableCell>
+                      <TableCell>
+                        {user.email || "-"}
                       </TableCell>
                       <TableCell>
                         <span

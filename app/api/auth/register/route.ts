@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { createUser, findUserByUsername } from "@/lib/auth/user-storage";
 import { hashPassword } from "@/lib/auth/auth-utils";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limiter";
+import { sendRegistrationPendingEmail } from "@/lib/email";
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(req: NextRequest) {
   try {
@@ -16,12 +19,20 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { username, password, name } = body;
+    const { username, password, name, email } = body;
 
     // ตรวจสอบ input
     if (!username || !password) {
       return NextResponse.json(
         { error: "Username and password are required" },
+        { status: 400 }
+      );
+    }
+
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
+      return NextResponse.json(
+        { error: "กรุณากรอกอีเมลให้ถูกต้อง" },
         { status: 400 }
       );
     }
@@ -59,11 +70,22 @@ export async function POST(req: NextRequest) {
     const newUser = await createUser({
       username: cleanUsername,
       name: name ? String(name).trim() : undefined,
+      email: cleanEmail,
       passwordHash,
       role: "user", // Enforce standard user role
       isActive: true,
       isApproved: false, // ต้องรอการอนุมัติจาก admin
     });
+
+    // ส่งอีเมลแจ้งผู้สมัคร (ไม่บล็อกการสมัครถ้าส่งเมลไม่สำเร็จ)
+    const mailResult = await sendRegistrationPendingEmail({
+      to: cleanEmail,
+      username: cleanUsername,
+      name: name ? String(name).trim() : undefined,
+    });
+    if (!mailResult.ok) {
+      console.warn("Registration email was not sent:", mailResult.error);
+    }
 
     const { passwordHash: _, ...userWithoutPassword } = newUser;
 
@@ -72,6 +94,7 @@ export async function POST(req: NextRequest) {
         success: true,
         message: "ลงทะเบียนสำเร็จแล้ว บัญชีของคุณกำลังรอการอนุมัติจากผู้ดูแลระบบ",
         pendingApproval: true,
+        emailSent: mailResult.ok,
         user: userWithoutPassword,
       },
       { status: 201 }

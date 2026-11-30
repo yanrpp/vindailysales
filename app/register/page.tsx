@@ -12,6 +12,7 @@ import Link from "next/link";
 
 export default function RegisterPage() {
   const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -32,6 +33,12 @@ export default function RegisterPage() {
       return;
     }
 
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!email.trim() || !emailRegex.test(email.trim())) {
+      setError("กรุณากรอกอีเมลให้ถูกต้อง");
+      return;
+    }
+
     // ตรวจสอบ password match
     if (password !== confirmPassword) {
       setError("รหัสผ่านไม่ตรงกัน");
@@ -48,15 +55,21 @@ export default function RegisterPage() {
     setSuccess(null);
 
     try {
-      await register(username, password, name || undefined);
+      await register(username, password, name || undefined, email.trim());
       // ถ้าสมัครสำเร็จจะได้ token และ redirect
       router.push("/");
     } catch (err: any) {
       // ถ้า error message บอกว่า pending approval แสดงเป็น success message
-      if (err.message && err.message.includes("pending approval")) {
+      if (
+        err.pendingApproval ||
+        (err.message &&
+          (err.message.includes("pending approval") ||
+            err.message.includes("รอการอนุมัติ")))
+      ) {
         setSuccess(err.message);
         // Reset form
         setName("");
+        setEmail("");
         setUsername("");
         setPassword("");
         setConfirmPassword("");
@@ -101,6 +114,20 @@ export default function RegisterPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 disabled={loading}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="email">อีเมล</Label>
+              <Input
+                id="email"
+                type="email"
+                placeholder="name@example.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                disabled={loading}
+                autoComplete="email"
               />
             </div>
 
@@ -167,4 +194,3 @@ export default function RegisterPage() {
     </div>
   );
 }
-
