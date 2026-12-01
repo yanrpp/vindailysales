@@ -7,7 +7,7 @@ export const POST = requireAuth(async (req) => {
   try {
     if (!req.user) {
       return NextResponse.json(
-        { error: "User not found" },
+        { error: "ไม่พบข้อมูลผู้ใช้" },
         { status: 401 }
       );
     }
@@ -17,14 +17,14 @@ export const POST = requireAuth(async (req) => {
 
     if (!currentPassword || !newPassword) {
       return NextResponse.json(
-        { error: "Current password and new password are required" },
+        { error: "กรุณากรอกรหัสผ่านปัจจุบันและรหัสผ่านใหม่" },
         { status: 400 }
       );
     }
 
     if (newPassword.length < 6) {
       return NextResponse.json(
-        { error: "New password must be at least 6 characters" },
+        { error: "รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร" },
         { status: 400 }
       );
     }
@@ -32,7 +32,7 @@ export const POST = requireAuth(async (req) => {
     const user = await findUserById(req.user.userId);
     if (!user) {
       return NextResponse.json(
-        { error: "User not found" },
+        { error: "ไม่พบข้อมูลผู้ใช้" },
         { status: 404 }
       );
     }
@@ -44,7 +44,7 @@ export const POST = requireAuth(async (req) => {
     );
     if (!isValidPassword) {
       return NextResponse.json(
-        { error: "Current password is incorrect" },
+        { error: "รหัสผ่านปัจจุบันไม่ถูกต้อง" },
         { status: 401 }
       );
     }
@@ -57,14 +57,13 @@ export const POST = requireAuth(async (req) => {
 
     return NextResponse.json({
       success: true,
-      message: "Password changed successfully",
+      message: "เปลี่ยนรหัสผ่านสำเร็จแล้ว",
     });
   } catch (error) {
     console.error("Change password error:", error);
     return NextResponse.json(
-      { error: "Internal server error" },
+      { error: "เกิดข้อผิดพลาดของระบบ กรุณาลองใหม่อีกครั้ง" },
       { status: 500 }
     );
   }
 });
-

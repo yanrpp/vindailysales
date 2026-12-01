@@ -116,10 +116,16 @@ export async function GET(
       ? `inline; filename*=UTF-8''${encodedName}`
       : `attachment; filename*=UTF-8''${encodedName}`;
 
+    const ext = String(item.extension || item.name?.split(".").pop() || "").toLowerCase();
+    let contentType = item.mimeType || "application/octet-stream";
+    if (ext === "html" || ext === "htm") {
+      contentType = "text/html; charset=utf-8";
+    }
+
     return new NextResponse(new Uint8Array(buffer), {
       status: 200,
       headers: {
-        "Content-Type": item.mimeType || "application/octet-stream",
+        "Content-Type": contentType,
         "Content-Disposition": disposition,
         "Content-Length": String(buffer.length),
         "Cache-Control": "private, max-age=3600",

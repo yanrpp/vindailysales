@@ -166,6 +166,41 @@ function formatTrashCountdown(trashedAt: string | null | undefined): string | nu
   return `ลบถาวรใน ${days} วัน`;
 }
 
+/** สิทธิ์ตามเจ้าของ / การแชร์ — ใช้ซ่อนปุ่มที่ทำไม่ได้ */
+function getDriveItemAccess(
+  item: DriveItem,
+  userId?: string | null,
+  userRole?: string | null
+) {
+  const isOwner = !!userId && (item.ownerId === userId || userRole === "admin");
+  const sharePerm =
+    item.myPermission ||
+    item.shares?.find((s) => s.sharedWithUserId === userId)?.permission;
+  const canEdit = isOwner || sharePerm === "EDIT";
+  return {
+    isOwner,
+    canEdit,
+    canShare: canEdit,
+    canRename: canEdit,
+    canMove: canEdit,
+    canTrash: canEdit,
+    canRestore: canEdit,
+    canPermanentDelete: isOwner,
+  };
+}
+
+/** เลือกรายการเพื่อ bulk ลบ/กู้คืนได้เฉพาะเมื่อมีสิทธิ์ */
+function canBulkSelectItem(
+  item: DriveItem,
+  userId?: string | null,
+  userRole?: string | null,
+  inTrash = false
+) {
+  const access = getDriveItemAccess(item, userId, userRole);
+  if (inTrash) return access.canRestore || access.canPermanentDelete;
+  return access.canTrash;
+}
+
 function isImageFile(item: DriveItem): boolean {
   if (item.type !== "FILE") return false;
   const mime = (item.mimeType || "").toLowerCase();
@@ -173,6 +208,18 @@ function isImageFile(item: DriveItem): boolean {
   return (
     mime.startsWith("image/") ||
     ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "heif"].includes(ext)
+  );
+}
+
+function isHtmlFile(item: DriveItem): boolean {
+  if (item.type !== "FILE") return false;
+  const mime = (item.mimeType || "").toLowerCase();
+  const ext = (item.extension || "").toLowerCase();
+  return (
+    ext === "html" ||
+    ext === "htm" ||
+    mime === "text/html" ||
+    mime === "application/xhtml+xml"
   );
 }
 
@@ -457,8 +504,17 @@ function DrivePageInner() {
     setSelectedIds(new Set());
   }, [section]);
 
+  const inTrashSection = section === "trash";
+  const selectableItems = items.filter((i) =>
+    canBulkSelectItem(i, user?.id, user?.role, inTrashSection)
+  );
+
   const toggleSelectItem = (id: string, e?: React.MouseEvent | React.ChangeEvent) => {
     if (e && "stopPropagation" in e) e.stopPropagation();
+    const item = items.find((i) => i.id === id);
+    if (item && !canBulkSelectItem(item, user?.id, user?.role, inTrashSection)) {
+      return;
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -468,12 +524,14 @@ function DrivePageInner() {
   };
 
   const selectAllItems = () => {
-    setSelectedIds(new Set(items.map((i) => i.id)));
+    setSelectedIds(new Set(selectableItems.map((i) => i.id)));
   };
 
   const clearSelection = () => setSelectedIds(new Set());
 
-  const allItemsSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
+  const allItemsSelected =
+    selectableItems.length > 0 &&
+    selectableItems.every((i) => selectedIds.has(i.id));
   const someItemsSelected = selectedIds.size > 0 && !allItemsSelected;
 
   // สร้างโฟลเดอร์ใหม่
@@ -1047,6 +1105,33 @@ function DrivePageInner() {
       return;
     }
 
+    // ไฟล์ .html / .htm → เปิดในแท็บเบราว์เซอร์ใหม่
+    if (isHtmlFile(item)) {
+      try {
+        const res = await fetch(`/api/drive/${item.id}/download?inline=true`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showToast(err.error || "ไม่สามารถเปิดไฟล์ HTML ได้", "error");
+          return;
+        }
+        const buffer = await res.arrayBuffer();
+        const blob = new Blob([buffer], { type: "text/html; charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const win = window.open(url, "_blank", "noopener,noreferrer");
+        if (!win) {
+          URL.revokeObjectURL(url);
+          showToast("เบราว์เซอร์บล็อกแท็บใหม่ กรุณาอนุญาตป๊อปอัป", "error");
+          return;
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } catch {
+        showToast("เกิดข้อผิดพลาดในการเปิดไฟล์ HTML", "error");
+      }
+      return;
+    }
+
     setPreviewItem(item);
     setPreviewLoading(true);
     setExcelSheets([]);
@@ -1070,7 +1155,7 @@ function DrivePageInner() {
           setExcelSheets(data.sheets);
         }
       } else if (
-        ["txt", "md", "json", "log", "xml", "html", "css", "js", "ts"].includes(ext) ||
+        ["txt", "md", "json", "log", "xml", "css", "js", "ts"].includes(ext) ||
         mime.startsWith("text/")
       ) {
         const res = await fetch(`/api/drive/${item.id}/download?format=text`, {
@@ -1403,8 +1488,8 @@ function DrivePageInner() {
           </div>
         )}
 
-        {/* Multi-select toolbar */}
-        {items.length > 0 && (
+        {/* Multi-select toolbar — แสดงเมื่อมีรายการที่ลบ/กู้คืนได้ */}
+        {selectableItems.length > 0 && (
           <div
             className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition-colors ${
               selectedIds.size > 0
@@ -1540,13 +1625,14 @@ function DrivePageInner() {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5">
             {items.map((item) => {
               const isSelected = selectedIds.has(item.id);
+              const canSelect = canBulkSelectItem(item, user?.id, user?.role, inTrashSection);
               const thumb = thumbUrls[item.id];
               const showImage = isImageFile(item) && thumb;
               return (
                 <div
                   key={item.id}
                   onClick={() => {
-                    if (selectedIds.size > 0) {
+                    if (selectedIds.size > 0 && canSelect) {
                       toggleSelectItem(item.id);
                       return;
                     }
@@ -1594,7 +1680,8 @@ function DrivePageInner() {
                     )}
                   </div>
 
-                  {/* Checkbox */}
+                  {/* Checkbox — เฉพาะรายการที่ลบ/กู้คืนได้ */}
+                  {canSelect && (
                   <div
                     className={`absolute top-2 left-2 z-10 ${
                       isSelected || selectedIds.size > 0
@@ -1611,6 +1698,7 @@ function DrivePageInner() {
                       aria-label={`เลือก ${item.name}`}
                     />
                   </div>
+                  )}
 
                   {/* More actions */}
                   <button
@@ -1645,6 +1733,12 @@ function DrivePageInner() {
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
                   {folders.map((folder) => {
                     const isSelected = selectedIds.has(folder.id);
+                    const canSelect = canBulkSelectItem(
+                      folder,
+                      user?.id,
+                      user?.role,
+                      inTrashSection
+                    );
                     const folderColor = folder.color || "#3b82f6";
                     const childCount = folder._count?.children || 0;
                     const countdown =
@@ -1653,7 +1747,7 @@ function DrivePageInner() {
                     <div
                       key={folder.id}
                       onClick={() => {
-                        if (selectedIds.size > 0) {
+                        if (selectedIds.size > 0 && canSelect) {
                           toggleSelectItem(folder.id);
                           return;
                         }
@@ -1686,6 +1780,7 @@ function DrivePageInner() {
                           style={{ color: folderColor, fill: folderColor + "35" }}
                         />
 
+                        {canSelect && (
                         <div
                           className={`absolute top-2.5 left-2.5 z-10 ${
                             isSelected || selectedIds.size > 0
@@ -1702,6 +1797,7 @@ function DrivePageInner() {
                             aria-label={`เลือก ${folder.name}`}
                           />
                         </div>
+                        )}
 
                         <div
                           className="absolute top-1.5 right-1.5 z-10 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
@@ -1719,7 +1815,8 @@ function DrivePageInner() {
                               fill={folder.isStarred ? "currentColor" : "none"}
                             />
                           </button>
-                          {!folder.isTrashed && (
+                          {!folder.isTrashed &&
+                            getDriveItemAccess(folder, user?.id, user?.role).canShare && (
                             <button
                               onClick={(e) => openShareModal(folder, e)}
                               className="p-1.5 rounded-lg bg-white/90 shadow-sm text-slate-500 hover:text-blue-600 hover:bg-white"
@@ -1793,11 +1890,17 @@ function DrivePageInner() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5">
                   {files.map((file) => {
                     const isSelected = selectedIds.has(file.id);
+                    const canSelect = canBulkSelectItem(
+                      file,
+                      user?.id,
+                      user?.role,
+                      inTrashSection
+                    );
                     return (
                     <div
                       key={file.id}
                       onClick={() => {
-                        if (selectedIds.size > 0) {
+                        if (selectedIds.size > 0 && canSelect) {
                           toggleSelectItem(file.id);
                           return;
                         }
@@ -1809,6 +1912,7 @@ function DrivePageInner() {
                           : "border-slate-200/80 hover:border-blue-300"
                       }`}
                     >
+                      {canSelect && (
                       <div
                         className={`absolute top-2.5 left-2.5 z-10 ${
                           isSelected || selectedIds.size > 0
@@ -1825,9 +1929,14 @@ function DrivePageInner() {
                           aria-label={`เลือก ${file.name}`}
                         />
                       </div>
+                      )}
                       {/* Top Header */}
                       <div className="flex items-start justify-between gap-2">
-                        <div className="p-2.5 rounded-xl bg-slate-50 group-hover:bg-white transition ml-5 overflow-hidden">
+                        <div
+                          className={`p-2.5 rounded-xl bg-slate-50 group-hover:bg-white transition overflow-hidden ${
+                            canSelect ? "ml-5" : ""
+                          }`}
+                        >
                           {isImageFile(file) && thumbUrls[file.id] ? (
                             // eslint-disable-next-line @next/next/no-img-element
                             <img
@@ -1858,6 +1967,7 @@ function DrivePageInner() {
                           </button>
                           {!file.isTrashed && (
                             <>
+                              {getDriveItemAccess(file, user?.id, user?.role).canShare && (
                               <button
                                 onClick={(e) => openShareModal(file, e)}
                                 className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600"
@@ -1865,6 +1975,7 @@ function DrivePageInner() {
                               >
                                 <Share2 className="h-4 w-4" />
                               </button>
+                              )}
                               <button
                                 onClick={(e) => handleDownload(file, e)}
                                 className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-emerald-600"
@@ -1957,6 +2068,7 @@ function DrivePageInner() {
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase border-b border-slate-200">
                   <tr>
+                    {selectableItems.length > 0 && (
                     <th className="py-3 px-3 w-10">
                       <input
                         type="checkbox"
@@ -1971,6 +2083,7 @@ function DrivePageInner() {
                         aria-label="เลือกทั้งหมด"
                       />
                     </th>
+                    )}
                     <th className="py-3 px-4">ชื่อรายการ</th>
                     <th className="py-3 px-4">เจ้าของ / ผู้ส่ง</th>
                     <th className="py-3 px-4">
@@ -1983,11 +2096,17 @@ function DrivePageInner() {
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {items.map((item) => {
                     const isSelected = selectedIds.has(item.id);
+                    const canSelect = canBulkSelectItem(
+                      item,
+                      user?.id,
+                      user?.role,
+                      inTrashSection
+                    );
                     return (
                     <tr
                       key={item.id}
                       onClick={() => {
-                        if (selectedIds.size > 0) {
+                        if (selectedIds.size > 0 && canSelect) {
                           toggleSelectItem(item.id);
                           return;
                         }
@@ -1997,10 +2116,12 @@ function DrivePageInner() {
                         isSelected ? "bg-blue-50/70" : "hover:bg-blue-50/40"
                       }`}
                     >
+                      {selectableItems.length > 0 && (
                       <td
                         className="py-3 px-3 w-10"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {canSelect ? (
                         <input
                           type="checkbox"
                           checked={isSelected}
@@ -2008,7 +2129,9 @@ function DrivePageInner() {
                           className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
                           aria-label={`เลือก ${item.name}`}
                         />
+                        ) : null}
                       </td>
+                      )}
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
                           {renderFileIcon(item, "h-6 w-6 flex-shrink-0")}
@@ -2067,6 +2190,7 @@ function DrivePageInner() {
                           </button>
                           {!item.isTrashed && (
                             <>
+                              {getDriveItemAccess(item, user?.id, user?.role).canShare && (
                               <button
                                 onClick={(e) => openShareModal(item, e)}
                                 className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600"
@@ -2074,6 +2198,7 @@ function DrivePageInner() {
                               >
                                 <Share2 className="h-4 w-4" />
                               </button>
+                              )}
                               {item.type === "FILE" && (
                                 <button
                                   onClick={(e) => handleDownload(item, e)}
@@ -2142,7 +2267,10 @@ function DrivePageInner() {
                   )}
                 </div>
 
-                {/* Action Buttons Grid */}
+                {/* Action Buttons Grid — แสดงเฉพาะปุ่มที่มีสิทธิ์ */}
+                {(() => {
+                  const access = getDriveItemAccess(detailItem, user?.id, user?.role);
+                  return (
                 <div className="grid grid-cols-2 gap-2">
                   {!detailItem.isTrashed ? (
                     <>
@@ -2158,7 +2286,7 @@ function DrivePageInner() {
                             className="justify-start gap-2"
                           >
                             <Eye className="h-4 w-4 text-blue-600" />
-                            เปิดดูพรีวิว
+                            {isHtmlFile(detailItem) ? "เปิดในแท็บใหม่" : "เปิดดูพรีวิว"}
                           </Button>
                           <Button
                             variant="outline"
@@ -2171,6 +2299,7 @@ function DrivePageInner() {
                         </>
                       )}
 
+                      {access.canShare && (
                       <Button
                         variant="outline"
                         onClick={() => {
@@ -2183,7 +2312,9 @@ function DrivePageInner() {
                         <Share2 className="h-4 w-4 text-indigo-600" />
                         ส่งไฟล์ / แชร์
                       </Button>
+                      )}
 
+                      {access.canRename && (
                       <Button
                         variant="outline"
                         onClick={() => {
@@ -2198,7 +2329,9 @@ function DrivePageInner() {
                         <Edit3 className="h-4 w-4 text-amber-600" />
                         เปลี่ยนชื่อ / แก้ไข
                       </Button>
+                      )}
 
+                      {access.canMove && (
                       <Button
                         variant="outline"
                         onClick={() => {
@@ -2211,7 +2344,9 @@ function DrivePageInner() {
                         <FolderInput className="h-4 w-4 text-purple-600" />
                         ย้ายโฟลเดอร์
                       </Button>
+                      )}
 
+                      {access.canTrash && (
                       <Button
                         variant="outline"
                         onClick={() => {
@@ -2224,9 +2359,17 @@ function DrivePageInner() {
                         <Trash2 className="h-4 w-4" />
                         ย้ายไปถังขยะ
                       </Button>
+                      )}
+
+                      {!access.canEdit && detailItem.type === "FOLDER" && (
+                        <p className="col-span-2 text-xs text-slate-500 text-center py-1">
+                          คุณมีสิทธิ์ดูเท่านั้น ไม่สามารถแก้ไขรายการนี้ได้
+                        </p>
+                      )}
                     </>
                   ) : (
                     <>
+                      {access.canRestore && (
                       <Button
                         variant="outline"
                         onClick={() => {
@@ -2239,6 +2382,8 @@ function DrivePageInner() {
                         <RotateCcw className="h-4 w-4" />
                         กู้คืนไฟล์
                       </Button>
+                      )}
+                      {access.canPermanentDelete && (
                       <Button
                         variant="destructive"
                         onClick={() => {
@@ -2251,9 +2396,17 @@ function DrivePageInner() {
                         <Trash2 className="h-4 w-4" />
                         ลบถาวร
                       </Button>
+                      )}
+                      {!access.canRestore && !access.canPermanentDelete && (
+                        <p className="col-span-2 text-xs text-slate-500 text-center py-1">
+                          คุณไม่มีสิทธิ์กู้คืนหรือลบรายการนี้
+                        </p>
+                      )}
                     </>
                   )}
                 </div>
+                  );
+                })()}
               </div>
             </>
           )}
@@ -2830,6 +2983,7 @@ function DrivePageInner() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
+                  {getDriveItemAccess(previewItem, user?.id, user?.role).canShare && (
                   <Button
                     variant="outline"
                     size="sm"
@@ -2839,6 +2993,7 @@ function DrivePageInner() {
                     <Share2 className="h-4 w-4" />
                     แชร์
                   </Button>
+                  )}
                   <Button
                     size="sm"
                     onClick={() => handleDownload(previewItem)}
