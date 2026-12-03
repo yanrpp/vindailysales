@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireAuth, AuthRequest } from "@/lib/auth/middleware";
 import { prisma } from "@/lib/prisma";
 import {
+  checkItemPermission,
   getFolderBreadcrumbs,
   saveBackupToLocalDisk,
   deleteLocalDiskBackup,
@@ -15,6 +16,26 @@ import crypto from "crypto";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
+
+/** ตรวจว่า user มีสิทธิ์อัปโหลด/สร้างในโฟลเดอร์ปลายทาง (เจ้าของ, admin หรือได้รับสิทธิ์ EDIT) */
+async function assertCanWriteToFolder(
+  parentId: string | null,
+  userId: string,
+  role?: string
+): Promise<NextResponse | null> {
+  if (!parentId) return null;
+  const access = await checkItemPermission(parentId, userId, role);
+  if (!access.allowed || (access.permission !== "OWNER" && access.permission !== "EDIT")) {
+    return NextResponse.json(
+      { error: "คุณไม่มีสิทธิ์อัปโหลดไฟล์เข้าโฟลเดอร์นี้" },
+      { status: 403 }
+    );
+  }
+  if (access.item?.type !== "FOLDER") {
+    return NextResponse.json({ error: "ปลายทางไม่ใช่โฟลเดอร์" }, { status: 400 });
+  }
+  return null;
+}
 
 /** ขนาดไฟล์สูงสุดต่อการอัปโหลด */
 export const DRIVE_MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
@@ -37,7 +58,7 @@ export const GET = requireAuth(async (req: AuthRequest) => {
     const section = searchParams.get("section") || "my-drive"; // "my-drive" | "shared-with-me" | "shared-by-me" | "starred" | "trash" | "recent"
     const parentId = searchParams.get("parentId") || null;
     const search = searchParams.get("search")?.trim() || "";
-    const fileType = searchParams.get("fileType") || "ALL"; // "ALL" | "FOLDER" | "IMAGE" | "PDF" | "EXCEL" | "DOC" | "OTHER"
+    const fileType = searchParams.get("fileType") || "ALL"; // "ALL" | "FOLDER" | "IMAGE" | "PDF" | "EXCEL" | "HTML" | "DOC" | "MEDIA" | "ARCHIVE" | "OTHER"
     const sortBy = searchParams.get("sortBy") || "updatedAt"; // "name" | "updatedAt" | "size"
     const sortOrder = (searchParams.get("sortOrder") || "desc") as "asc" | "desc";
 
@@ -61,29 +82,74 @@ export const GET = requireAuth(async (req: AuthRequest) => {
     const quotaBytes = 10 * 1024 * 1024 * 1024; // 10 GB quota per user
 
     // สร้างเงื่อนไขการกรองประเภทไฟล์
-    const buildMimeFilter = () => {
-      if (fileType === "ALL") return {};
-      if (fileType === "FOLDER") return { type: "FOLDER" };
-      if (fileType === "IMAGE") return { type: "FILE", mimeType: { startsWith: "image/" } };
-      if (fileType === "PDF") return { type: "FILE", mimeType: "application/pdf" };
-      if (fileType === "EXCEL") {
-        return {
-          type: "FILE",
+    const imageCond: any = {
+      OR: [
+        { mimeType: { startsWith: "image/" } },
+        { extension: { in: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "heif"] } },
+      ],
+    };
+    const pdfCond: any = {
+      OR: [{ mimeType: "application/pdf" }, { extension: "pdf" }],
+    };
+    const excelCond: any = {
+      OR: [
+        { extension: { in: ["xls", "xlsx", "csv"] } },
+        { mimeType: { contains: "spreadsheet" } },
+        { mimeType: { contains: "excel" } },
+        { mimeType: "text/csv" },
+      ],
+    };
+    const htmlCond: any = {
+      OR: [{ extension: { in: ["html", "htm"] } }, { mimeType: "text/html" }],
+    };
+    const docCond: any = {
+      AND: [
+        {
           OR: [
-            { extension: { in: ["xls", "xlsx", "csv"] } },
-            { mimeType: { contains: "spreadsheet" } },
-            { mimeType: { contains: "excel" } },
-            { mimeType: "text/csv" },
-          ],
-        };
-      }
-      if (fileType === "DOC") {
-        return {
-          type: "FILE",
-          OR: [
-            { extension: { in: ["doc", "docx", "txt", "md", "json"] } },
+            { extension: { in: ["doc", "docx", "txt", "md", "json", "ppt", "pptx", "rtf", "xml"] } },
             { mimeType: { startsWith: "text/" } },
             { mimeType: { contains: "word" } },
+            { mimeType: { contains: "presentation" } },
+          ],
+        },
+        { NOT: htmlCond },
+        { NOT: excelCond },
+      ],
+    };
+    const mediaCond: any = {
+      OR: [
+        { mimeType: { startsWith: "video/" } },
+        { mimeType: { startsWith: "audio/" } },
+        { extension: { in: ["mp4", "mov", "avi", "mkv", "webm", "mp3", "wav", "m4a", "ogg"] } },
+      ],
+    };
+    const archiveCond: any = {
+      OR: [
+        { extension: { in: ["zip", "rar", "7z", "tar", "gz"] } },
+        { mimeType: { contains: "zip" } },
+        { mimeType: { contains: "compressed" } },
+        { mimeType: { contains: "x-rar" } },
+        { mimeType: { contains: "x-7z" } },
+      ],
+    };
+
+    // ห่อด้วย AND เสมอ เพื่อไม่ให้ทับคีย์ OR/type ของเงื่อนไขสิทธิ์ในแต่ละหมวด (recent/starred/shared-by-me)
+    const buildMimeFilter = (): any => {
+      const fileOnly = { type: "FILE" };
+      if (fileType === "ALL") return {};
+      if (fileType === "FOLDER") return { AND: [{ type: "FOLDER" }] };
+      if (fileType === "IMAGE") return { AND: [fileOnly, imageCond] };
+      if (fileType === "PDF") return { AND: [fileOnly, pdfCond] };
+      if (fileType === "EXCEL") return { AND: [fileOnly, excelCond] };
+      if (fileType === "HTML") return { AND: [fileOnly, htmlCond] };
+      if (fileType === "DOC") return { AND: [fileOnly, docCond] };
+      if (fileType === "MEDIA") return { AND: [fileOnly, mediaCond] };
+      if (fileType === "ARCHIVE") return { AND: [fileOnly, archiveCond] };
+      if (fileType === "OTHER") {
+        return {
+          AND: [
+            fileOnly,
+            { NOT: [imageCond, pdfCond, excelCond, htmlCond, docCond, mediaCond, archiveCond] },
           ],
         };
       }
@@ -277,9 +343,81 @@ export const POST = requireAuth(async (req: AuthRequest) => {
     const userId = req.user!.userId;
     const contentType = req.headers.get("content-type") || "";
 
-    // กรณีที่ 1: สร้างโฟลเดอร์ใหม่ (JSON)
+    // กรณีที่ 1: สร้างโฟลเดอร์ใหม่ หรือ ลงทะเบียนไฟล์ที่อัปโหลดขึ้น Vercel Blob โดยตรงแล้ว (JSON)
     if (contentType.includes("application/json")) {
       const body = await req.json();
+
+      // 1.1 ลงทะเบียนไฟล์ที่ client อัปโหลดขึ้น Blob โดยตรง (ข้ามลิมิต body 4.5 MB ของ Vercel)
+      if (body.action === "register-blob") {
+        const { blobUrl, fileName, mimeType, size, parentId, description, shareWithUserId, shareNote } = body;
+
+        if (
+          typeof blobUrl !== "string" ||
+          !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(blobUrl)
+        ) {
+          return NextResponse.json({ error: "ลิงก์ไฟล์ไม่ถูกต้อง" }, { status: 400 });
+        }
+        if (!fileName || typeof fileName !== "string") {
+          return NextResponse.json({ error: "ไม่พบชื่อไฟล์" }, { status: 400 });
+        }
+        const fileSize = Number(size) || 0;
+        if (fileSize > DRIVE_MAX_FILE_SIZE_BYTES) {
+          return NextResponse.json(
+            { error: `ไฟล์มีขนาดเกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์` },
+            { status: 413 }
+          );
+        }
+
+        const ext = fileName.includes(".")
+          ? fileName.split(".").pop()?.toLowerCase() || ""
+          : "";
+
+        const blobParentId = parentId && parentId !== "null" ? parentId : null;
+        const denied = await assertCanWriteToFolder(blobParentId, userId, req.user!.role);
+        if (denied) return denied;
+
+        const item = await prisma.driveItem.create({
+          data: {
+            name: fileName,
+            type: "FILE",
+            mimeType: mimeType || "application/octet-stream",
+            size: fileSize,
+            extension: ext,
+            description: description || null,
+            parentId: blobParentId,
+            ownerId: userId,
+            storageType: "BLOB",
+            blobUrl,
+            ...(shareWithUserId
+              ? {
+                  shares: {
+                    create: {
+                      sharedWithUserId: shareWithUserId,
+                      sharedByUserId: userId,
+                      permission: "VIEW",
+                      note: shareNote || null,
+                    },
+                  },
+                }
+              : {}),
+          },
+          include: {
+            owner: { select: { id: true, username: true, name: true } },
+            shares: {
+              include: {
+                sharedWithUser: { select: { id: true, username: true, name: true } },
+              },
+            },
+          },
+        });
+
+        return NextResponse.json({
+          success: true,
+          items: [item],
+          message: "อัปโหลดสำเร็จ 1 ไฟล์",
+        });
+      }
+
       const { name, parentId, description, color } = body;
 
       if (!name || !name.trim()) {
@@ -327,6 +465,9 @@ export const POST = requireAuth(async (req: AuthRequest) => {
           { status: 400 }
         );
       }
+
+      const denied = await assertCanWriteToFolder(parentId, userId, req.user!.role);
+      if (denied) return denied;
 
       const createdItems = [];
       const oversized = files.filter((f) => f.size > DRIVE_MAX_FILE_SIZE_BYTES);

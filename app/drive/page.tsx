@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
+import { upload as uploadToBlobClient } from "@vercel/blob/client";
 import { useAuth } from "@/lib/auth/auth-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -50,6 +51,8 @@ import {
   AlertCircle,
   ExternalLink,
   Info,
+  Play,
+  FileVideo,
 } from "lucide-react";
 
 interface DriveUser {
@@ -166,6 +169,19 @@ function formatTrashCountdown(trashedAt: string | null | undefined): string | nu
   return `ลบถาวรใน ${days} วัน`;
 }
 
+const FILE_TYPE_FILTERS: { value: string; label: string }[] = [
+  { value: "ALL", label: "ทั้งหมด" },
+  { value: "FOLDER", label: "โฟลเดอร์" },
+  { value: "IMAGE", label: "รูปภาพ" },
+  { value: "PDF", label: "PDF" },
+  { value: "EXCEL", label: "Excel / CSV" },
+  { value: "DOC", label: "เอกสาร" },
+  { value: "HTML", label: "HTML" },
+  { value: "MEDIA", label: "วิดีโอ / เสียง" },
+  { value: "ARCHIVE", label: "ไฟล์บีบอัด" },
+  { value: "OTHER", label: "อื่นๆ" },
+];
+
 /** สิทธิ์ตามเจ้าของ / การแชร์ — ใช้ซ่อนปุ่มที่ทำไม่ได้ */
 function getDriveItemAccess(
   item: DriveItem,
@@ -211,6 +227,19 @@ function isImageFile(item: DriveItem): boolean {
   );
 }
 
+function isVideoFile(item: DriveItem): boolean {
+  if (item.type !== "FILE") return false;
+  const mime = (item.mimeType || "").toLowerCase();
+  const ext = (item.extension || "").toLowerCase();
+  return (
+    mime.startsWith("video/") ||
+    ["mp4", "mov", "webm", "m4v", "ogv", "mkv", "avi"].includes(ext)
+  );
+}
+
+/** วิดีโอที่ไม่ได้เก็บบน Blob จะดึงมาทำตัวอย่างเฉพาะไฟล์ไม่ใหญ่เกินนี้ */
+const VIDEO_THUMB_MAX_BYTES = 30 * 1024 * 1024;
+
 function isHtmlFile(item: DriveItem): boolean {
   if (item.type !== "FILE") return false;
   const mime = (item.mimeType || "").toLowerCase();
@@ -252,7 +281,18 @@ function DrivePageInner() {
   });
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [bulkDownloading, setBulkDownloading] = useState(false);
+  const [bulkDownloadProgress, setBulkDownloadProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+    name: string;
+  } | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   // Modals State
@@ -419,7 +459,15 @@ function DrivePageInner() {
   useEffect(() => {
     if (!token || (viewMode !== "gallery" && viewMode !== "grid")) return;
 
-    const imageItems = items.filter(isImageFile);
+    // รูปภาพโหลดก่อน แล้วค่อยวิดีโอ (วิดีโอที่ไม่ได้อยู่บน Blob จำกัดขนาดไม่ให้ดึงไฟล์ใหญ่มาทั้งไฟล์)
+    const imageItems = [
+      ...items.filter(isImageFile),
+      ...items.filter(
+        (i) =>
+          isVideoFile(i) &&
+          (Boolean(i.blobUrl && i.blobUrl.startsWith("http")) || i.size <= VIDEO_THUMB_MAX_BYTES)
+      ),
+    ];
     let cancelled = false;
 
     const loadThumbs = async () => {
@@ -587,65 +635,141 @@ function DrivePageInner() {
 
   const uploadFiles = async (
     filesToUpload: File[],
-    options?: { description?: string; shareWithUserId?: string; shareNote?: string }
+    options?: {
+      description?: string;
+      shareWithUserId?: string;
+      shareNote?: string;
+      /** อัปโหลดเข้าโฟลเดอร์นี้โดยตรง (เช่น ลากไฟล์วางบนการ์ดโฟลเดอร์) */
+      targetFolderId?: string | null;
+      targetFolderName?: string;
+    }
   ) => {
     if (!filesToUpload || filesToUpload.length === 0) return;
     if (!validateDriveFiles(filesToUpload)) return;
 
     setUploading(true);
     try {
-      const formData = new FormData();
-      if (section === "my-drive" && currentFolderId) {
-        formData.append("parentId", currentFolderId);
-      }
-      if (options?.description) formData.append("description", options.description);
-      if (options?.shareWithUserId) formData.append("shareWithUserId", options.shareWithUserId);
-      if (options?.shareNote) formData.append("shareNote", options.shareNote);
+      const parentId =
+        options?.targetFolderId !== undefined
+          ? options.targetFolderId
+          : section === "my-drive" && currentFolderId
+          ? currentFolderId
+          : null;
 
-      for (const f of filesToUpload) {
-        formData.append("files", f);
-      }
-
-      const res = await fetch("/api/drive", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-        body: formData,
-      });
-
-      let data: any = null;
+      // ตรวจว่าเปิดใช้อัปโหลดตรงไป Vercel Blob ได้ไหม (production บน Vercel ส่ง body ได้ไม่เกิน ~4.5 MB ต่อ request)
+      let blobDirect = false;
       try {
-        data = await res.json();
+        const cfg = await fetch("/api/drive/blob-upload", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cfg.ok) blobDirect = !!(await cfg.json()).enabled;
       } catch {
-        const text = await res.text().catch(() => "");
-        showToast(
-          res.status === 413
-            ? `อัปโหลดไม่สำเร็จ: ขนาดไฟล์ใหญ่เกินไป (จำกัด ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์)`
-            : `อัปโหลดไม่สำเร็จ (HTTP ${res.status})${text ? `: ${text.slice(0, 180)}` : ""}`,
-          "error"
-        );
-        return;
+        blobDirect = false;
       }
 
-      if (res.ok && data.success) {
-        showToast(
-          options?.shareWithUserId
-            ? `อัปโหลดและส่งไฟล์สำเร็จ ${filesToUpload.length} รายการ`
-            : `อัปโหลดสำเร็จ ${filesToUpload.length} ไฟล์`
-        );
+      let okCount = 0;
+      const failed: string[] = [];
+      let lastError = "";
+
+      // อัปโหลดทีละไฟล์ — ไม่รวมหลายไฟล์ใน request เดียว เพื่อไม่ชนลิมิตของ serverless
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const f = filesToUpload[i];
+        setUploadProgress({ current: i + 1, total: filesToUpload.length, name: f.name });
+
+        try {
+          if (blobDirect) {
+            // 1) เบราว์เซอร์อัปโหลดไฟล์ขึ้น Vercel Blob โดยตรง
+            const safeName = f.name.replace(/[^a-zA-Z0-9._\u0E00-\u0E7F-]/g, "_");
+            const blob = await uploadToBlobClient(`drive/${Date.now()}_${safeName}`, f, {
+              access: "public",
+              handleUploadUrl: "/api/drive/blob-upload",
+              clientPayload: JSON.stringify({ token }),
+              headers: { Authorization: `Bearer ${token}` },
+              multipart: f.size > 20 * 1024 * 1024,
+              contentType: f.type || "application/octet-stream",
+            });
+
+            // 2) ลงทะเบียนข้อมูลไฟล์ในฐานข้อมูล (request เล็ก ๆ แบบ JSON)
+            const res = await fetch("/api/drive", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                action: "register-blob",
+                blobUrl: blob.url,
+                fileName: f.name,
+                mimeType: f.type,
+                size: f.size,
+                parentId,
+                description: options?.description || null,
+                shareWithUserId: options?.shareWithUserId || null,
+                shareNote: options?.shareNote || null,
+              }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data?.success) {
+              throw new Error(data?.error || `HTTP ${res.status}`);
+            }
+          } else {
+            // Fallback (local / ไม่มี Blob token): ส่งผ่าน API ทีละไฟล์
+            const formData = new FormData();
+            if (parentId) formData.append("parentId", parentId);
+            if (options?.description) formData.append("description", options.description);
+            if (options?.shareWithUserId) formData.append("shareWithUserId", options.shareWithUserId);
+            if (options?.shareNote) formData.append("shareNote", options.shareNote);
+            formData.append("files", f);
+
+            const res = await fetch("/api/drive", {
+              method: "POST",
+              headers: { Authorization: `Bearer ${token}` },
+              body: formData,
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data?.success) {
+              throw new Error(
+                data?.error ||
+                  (res.status === 413
+                    ? `ไฟล์ใหญ่เกินที่เซิร์ฟเวอร์รับได้ (HTTP 413) — ต้องตั้งค่า Vercel Blob เพื่ออัปโหลดไฟล์ใหญ่`
+                    : `HTTP ${res.status}`)
+              );
+            }
+          }
+          okCount += 1;
+        } catch (err: any) {
+          failed.push(f.name);
+          lastError = String(err?.message || "");
+        }
+      }
+
+      if (okCount > 0) {
+        fetchDriveItems();
         setShowUploadModal(false);
         setSelectedFiles([]);
         setUploadDescription("");
         setUploadShareUserId("");
         setUploadShareNote("");
-        fetchDriveItems();
+      }
+
+      if (failed.length === 0) {
+        showToast(
+          options?.shareWithUserId
+            ? `อัปโหลดและส่งไฟล์สำเร็จ ${okCount} รายการ`
+            : options?.targetFolderName
+            ? `อัปโหลดสำเร็จ ${okCount} ไฟล์ ไปยังโฟลเดอร์ "${options.targetFolderName}"`
+            : `อัปโหลดสำเร็จ ${okCount} ไฟล์`
+        );
+      } else if (okCount > 0) {
+        showToast(
+          `อัปโหลดสำเร็จ ${okCount} ไฟล์ ไม่สำเร็จ ${failed.length} ไฟล์ (${failed
+            .slice(0, 2)
+            .join(", ")}${failed.length > 2 ? "…" : ""})${lastError ? `: ${lastError}` : ""}`,
+          "error"
+        );
       } else {
         showToast(
-          data?.error ||
-            (res.status === 413
-              ? `ขนาดไฟล์เกิน ${DRIVE_MAX_FILE_SIZE_LABEL}/ไฟล์`
-              : `อัปโหลดไฟล์ไม่สำเร็จ (HTTP ${res.status})`),
+          `อัปโหลดไม่สำเร็จ${lastError ? `: ${lastError}` : ""}`,
           "error"
         );
       }
@@ -664,6 +788,7 @@ function DrivePageInner() {
       }
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -690,6 +815,55 @@ function DrivePageInner() {
       await uploadFiles(droppedFiles);
     }
   };
+
+  // ลากไฟล์จากเครื่องไปวางบนโฟลเดอร์ → อัปโหลดเข้าโฟลเดอร์นั้นทันที
+  const hasOsFiles = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer?.types || []).includes("Files");
+
+  const folderDropProps = (item: DriveItem) => {
+    if (item.type !== "FOLDER" || item.isTrashed || section === "trash") return {};
+    if (!getDriveItemAccess(item, user?.id, user?.role).canEdit) return {};
+    return {
+      onDragOver: (e: React.DragEvent) => {
+        if (!hasOsFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = "copy";
+        setIsDraggingOver(false);
+        setDropTargetFolderId(item.id);
+      },
+      onDragLeave: (e: React.DragEvent) => {
+        if (!hasOsFiles(e)) return;
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        e.stopPropagation();
+        setDropTargetFolderId((cur) => (cur === item.id ? null : cur));
+      },
+      onDrop: async (e: React.DragEvent) => {
+        if (!hasOsFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setDropTargetFolderId(null);
+        setIsDraggingOver(false);
+        const droppedFiles = Array.from(e.dataTransfer.files);
+        if (droppedFiles.length > 0) {
+          await uploadFiles(droppedFiles, {
+            targetFolderId: item.id,
+            targetFolderName: item.name,
+          });
+        }
+      },
+    };
+  };
+
+  const renderFolderDropOverlay = (item: DriveItem) =>
+    dropTargetFolderId === item.id ? (
+      <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 rounded-[inherit] bg-blue-600/85 text-white pointer-events-none">
+        <Upload className="h-6 w-6 animate-bounce" />
+        <span className="text-xs font-semibold px-2 text-center">
+          วางเพื่ออัปโหลดเข้า &quot;{item.name}&quot;
+        </span>
+      </div>
+    ) : null;
 
   // ติดดาว / เลิกติดดาว
   const handleToggleStar = async (item: DriveItem, e?: React.MouseEvent) => {
@@ -763,6 +937,88 @@ function DrivePageInner() {
         }
       },
     });
+  };
+
+  // ดาวน์โหลดรายการที่เลือกทั้งหมด (หลายไฟล์ → รวมเป็น .zip)
+  const handleBulkDownload = async () => {
+    const selectedFiles = items.filter((i) => selectedIds.has(i.id) && i.type === "FILE");
+    const skippedFolders = items.filter((i) => selectedIds.has(i.id) && i.type === "FOLDER").length;
+
+    if (selectedFiles.length === 0) {
+      showToast("ไม่มีไฟล์ที่ดาวน์โหลดได้ในรายการที่เลือก (โฟลเดอร์ดาวน์โหลดไม่ได้)", "error");
+      return;
+    }
+
+    if (selectedFiles.length === 1) {
+      await handleDownload(selectedFiles[0]);
+      return;
+    }
+
+    setBulkDownloading(true);
+    try {
+      const { default: JSZip } = await import("jszip");
+      const zip = new JSZip();
+      const usedNames = new Set<string>();
+      let okCount = 0;
+      const failed: string[] = [];
+
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const f = selectedFiles[i];
+        setBulkDownloadProgress({ current: i + 1, total: selectedFiles.length });
+        try {
+          const res = await fetch(`/api/drive/${f.id}/download`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+
+          // กันชื่อซ้ำใน zip
+          let name = f.name;
+          if (usedNames.has(name)) {
+            const dot = name.lastIndexOf(".");
+            const base = dot > 0 ? name.slice(0, dot) : name;
+            const ext = dot > 0 ? name.slice(dot) : "";
+            let n = 2;
+            while (usedNames.has(`${base} (${n})${ext}`)) n += 1;
+            name = `${base} (${n})${ext}`;
+          }
+          usedNames.add(name);
+          zip.file(name, blob);
+          okCount += 1;
+        } catch {
+          failed.push(f.name);
+        }
+      }
+
+      if (okCount === 0) {
+        showToast("ดาวน์โหลดไม่สำเร็จ ไม่สามารถอ่านไฟล์ที่เลือกได้", "error");
+        return;
+      }
+
+      const zipBlob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+      const stamp = new Date().toISOString().slice(0, 10);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `drive-${stamp}-${okCount}-files.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+
+      const notes: string[] = [];
+      if (failed.length > 0) notes.push(`ไม่สำเร็จ ${failed.length} ไฟล์`);
+      if (skippedFolders > 0) notes.push(`ข้ามโฟลเดอร์ ${skippedFolders} รายการ`);
+      showToast(
+        `ดาวน์โหลด ${okCount} ไฟล์เป็น .zip แล้ว${notes.length ? ` (${notes.join(", ")})` : ""}`,
+        failed.length > 0 ? "error" : "success"
+      );
+    } catch {
+      showToast("เกิดข้อผิดพลาดในการดาวน์โหลดไฟล์ทั้งหมด", "error");
+    } finally {
+      setBulkDownloading(false);
+      setBulkDownloadProgress(null);
+    }
   };
 
   // ลบ / กู้คืน / ลบถาวร หลายรายการพร้อมกัน
@@ -1209,6 +1465,9 @@ function DrivePageInner() {
     if (ext === "pdf" || mime === "application/pdf") {
       return <FileText className={`${sizeClass} text-red-600`} />;
     }
+    if (isVideoFile(item)) {
+      return <FileVideo className={`${sizeClass} text-violet-600`} />;
+    }
     if (["doc", "docx", "txt", "md"].includes(ext) || mime.startsWith("text/")) {
       return <FileText className={`${sizeClass} text-blue-600`} />;
     }
@@ -1366,19 +1625,6 @@ function DrivePageInner() {
             {/* Type Filter, Sort & View Switcher */}
             <div className="flex items-center gap-2 flex-wrap">
               <select
-                value={fileTypeFilter}
-                onChange={(e) => setFileTypeFilter(e.target.value)}
-                className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700"
-              >
-                <option value="ALL">ทุกประเภท</option>
-                <option value="FOLDER">โฟลเดอร์</option>
-                <option value="EXCEL">Excel / CSV</option>
-                <option value="PDF">PDF</option>
-                <option value="IMAGE">รูปภาพ</option>
-                <option value="DOC">เอกสาร / ข้อความ</option>
-              </select>
-
-              <select
                 value={`${sortBy}-${sortOrder}`}
                 onChange={(e) => {
                   const [by, order] = e.target.value.split("-");
@@ -1422,6 +1668,39 @@ function DrivePageInner() {
                 </button>
               </div>
             </div>
+            </div>
+
+            {/* ตัวกรองประเภทไฟล์ */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 -mb-1">
+              <span className="text-xs font-medium text-slate-500 shrink-0 mr-1">ประเภท:</span>
+              {FILE_TYPE_FILTERS.map((opt) => {
+                const active = fileTypeFilter === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setFileTypeFilter(opt.value)}
+                    className={`shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      active
+                        ? "border-blue-600 bg-blue-600 text-white shadow-sm"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:text-blue-700"
+                    }`}
+                    aria-pressed={active}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              {fileTypeFilter !== "ALL" && (
+                <button
+                  type="button"
+                  onClick={() => setFileTypeFilter("ALL")}
+                  className="shrink-0 inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800 px-1"
+                >
+                  <X className="h-3 w-3" />
+                  ล้างตัวกรอง
+                </button>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -1527,6 +1806,20 @@ function DrivePageInner() {
 
             {selectedIds.size > 0 && (
               <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleBulkDownload}
+                  disabled={bulkDownloading}
+                  className="gap-1.5 text-xs text-blue-700 border-blue-200 hover:bg-blue-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {bulkDownloading
+                    ? bulkDownloadProgress
+                      ? `กำลังรวมไฟล์ ${bulkDownloadProgress.current}/${bulkDownloadProgress.total}...`
+                      : "กำลังดาวน์โหลด..."
+                    : `ดาวน์โหลดทั้งหมด (${selectedIds.size})`}
+                </Button>
                 {section === "trash" ? (
                   <>
                     <Button
@@ -1627,7 +1920,8 @@ function DrivePageInner() {
               const isSelected = selectedIds.has(item.id);
               const canSelect = canBulkSelectItem(item, user?.id, user?.role, inTrashSection);
               const thumb = thumbUrls[item.id];
-              const showImage = isImageFile(item) && thumb;
+              const isVideo = isVideoFile(item);
+              const showImage = (isImageFile(item) || isVideo) && thumb;
               return (
                 <div
                   key={item.id}
@@ -1642,15 +1936,34 @@ function DrivePageInner() {
                     }
                     handleOpenPreview(item);
                   }}
+                  {...folderDropProps(item)}
                   className={`group relative aspect-square rounded-xl overflow-hidden border cursor-pointer transition-all shadow-2xs hover:shadow-md ${
-                    isSelected
+                    dropTargetFolderId === item.id
+                      ? "border-blue-600 ring-4 ring-blue-300"
+                      : isSelected
                       ? "border-blue-500 ring-2 ring-blue-200"
                       : "border-slate-200/80 hover:border-blue-300"
                   }`}
                   title={item.name}
                 >
+                  {renderFolderDropOverlay(item)}
                   {/* Thumbnail / Icon */}
-                  {showImage ? (
+                  {showImage && isVideo ? (
+                    <>
+                      <video
+                        src={`${thumb}#t=0.5`}
+                        className="absolute inset-0 h-full w-full object-cover pointer-events-none bg-slate-900"
+                        muted
+                        playsInline
+                        preload="metadata"
+                      />
+                      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white shadow">
+                          <Play className="h-5 w-5 ml-0.5" fill="currentColor" />
+                        </span>
+                      </div>
+                    </>
+                  ) : showImage ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
                       src={thumb}
@@ -1713,7 +2026,10 @@ function DrivePageInner() {
                     <MoreVertical className="h-3.5 w-3.5" />
                   </button>
 
-                  {isImageFile(item) && !thumb && (
+                  {(isImageFile(item) ||
+                    (isVideo &&
+                      (Boolean(item.blobUrl) || item.size <= VIDEO_THUMB_MAX_BYTES))) &&
+                    !thumb && (
                     <div className="absolute inset-0 flex items-center justify-center bg-slate-100 animate-pulse">
                       <ImageIcon className="h-8 w-8 text-slate-300" />
                     </div>
@@ -1753,13 +2069,17 @@ function DrivePageInner() {
                         }
                         if (!folder.isTrashed) setCurrentFolderId(folder.id);
                       }}
+                      {...folderDropProps(folder)}
                       className={`group relative flex flex-col overflow-hidden rounded-2xl border bg-white cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg ${
-                        isSelected
+                        dropTargetFolderId === folder.id
+                          ? "border-blue-600 ring-4 ring-blue-300 shadow-xl scale-[1.03]"
+                          : isSelected
                           ? "border-blue-400 ring-2 ring-blue-100 shadow-md"
                           : "border-slate-200/80 shadow-sm hover:border-blue-200"
                       }`}
                       title={folder.name}
                     >
+                      {renderFolderDropOverlay(folder)}
                       {/* Cover */}
                       <div
                         className="relative h-28 sm:h-32 flex items-center justify-center overflow-hidden"
@@ -1937,7 +2257,20 @@ function DrivePageInner() {
                             canSelect ? "ml-5" : ""
                           }`}
                         >
-                          {isImageFile(file) && thumbUrls[file.id] ? (
+                          {isVideoFile(file) && thumbUrls[file.id] ? (
+                            <div className="relative h-10 w-10 overflow-hidden rounded-lg bg-slate-900">
+                              <video
+                                src={`${thumbUrls[file.id]}#t=0.5`}
+                                className="h-full w-full object-cover pointer-events-none"
+                                muted
+                                playsInline
+                                preload="metadata"
+                              />
+                              <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                <Play className="h-4 w-4 text-white drop-shadow" fill="currentColor" />
+                              </span>
+                            </div>
+                          ) : isImageFile(file) && thumbUrls[file.id] ? (
                             // eslint-disable-next-line @next/next/no-img-element
                             <img
                               src={thumbUrls[file.id]}
@@ -2112,8 +2445,13 @@ function DrivePageInner() {
                         }
                         handleOpenPreview(item);
                       }}
+                      {...folderDropProps(item)}
                       className={`cursor-pointer transition ${
-                        isSelected ? "bg-blue-50/70" : "hover:bg-blue-50/40"
+                        dropTargetFolderId === item.id
+                          ? "bg-blue-100 outline outline-2 -outline-offset-2 outline-blue-500"
+                          : isSelected
+                          ? "bg-blue-50/70"
+                          : "hover:bg-blue-50/40"
                       }`}
                     >
                       {selectableItems.length > 0 && (
@@ -2598,7 +2936,9 @@ function DrivePageInner() {
               >
                 <Upload className="h-4 w-4" />
                 {uploading
-                  ? "กำลังอัปโหลด..."
+                  ? uploadProgress
+                    ? `กำลังอัปโหลด ${uploadProgress.current}/${uploadProgress.total}...`
+                    : "กำลังอัปโหลด..."
                   : uploadShareUserId
                   ? `อัปโหลดและส่งไฟล์ (${selectedFiles.length})`
                   : `อัปโหลดไฟล์ (${selectedFiles.length})`}
